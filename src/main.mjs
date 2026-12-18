@@ -2,6 +2,7 @@ import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, parse, resolve, sep } from 'node:path';
 import { openServer } from './server.mjs';
+import { readTeamRoster } from './team-contract.mjs';
 
 function checkPrivate(path, kind, uid) {
   const stat = lstatSync(path);
@@ -62,6 +63,7 @@ try {
     dotToken: process.env.BUILDER_INBOX_DOT_TOKEN,
     builderToken: process.env.BUILDER_INBOX_BUILDER_TOKEN,
     port: Number(rawPort),
+    teamMembers: readTeamRoster(process.env.BUILDER_INBOX_TEAM_ROSTER, process.env),
     dbPath: () => localDatabase(dir),
   });
   const stop = () => server.close().catch(() => {

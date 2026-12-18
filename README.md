@@ -2,7 +2,7 @@
 
 A local MCP inbox for PR handoffs. A builder records the exact commit it tested. A reviewer acknowledges that report and records a verdict on the same commit. Either can claim the PR briefly so two people do not work on different revisions at once.
 
-This is a **PR workflow pilot**. It does not open, edit, review, or merge GitHub PRs, inspect CI, execute instructions, or run work in the background. It has no GitHub credentials. A CI link is saved as text and is never opened or treated as proof.
+An optional team roster adds addressed project messages and a task queue. The two features and the PR tools share local storage but never share credentials. It does not open, edit, review, or merge GitHub PRs, inspect CI, execute instructions, or run work in the background. It has no GitHub credentials. A CI link is saved as text and is never opened or treated as proof.
 
 ## Run it locally
 
@@ -70,6 +70,39 @@ A repeat claim from the same role on the same head returns the active lease with
 - Each token identifies exactly one role. Use one independently acting client per role; clients sharing a token are treated as the same actor. Both roles can read this repo's inbox. The server does not log tokens or request bodies. This is not a defense against someone with access to the same OS account.
 - No hosted Dot or builder connection, OAuth, TLS, or remote deployment is included or verified. Local SDK clients are the tested entry point.
 
-Future: private project messages and a multi-agent task queue with due times; no remote command execution.
+## Private team inbox (optional)
+
+Enable the team tools alongside the existing PR inbox by setting a roster. Keep the two PR tokens above. Give each team actor a different token and a stable ID. Never reassign an actor ID to a different person or agent. Rotating a token for the same actor preserves that ID's access to its existing messages and tasks.
+
+```sh
+export BUILDER_INBOX_TEAM_TOKEN_PLANNER="$(node -p "require('node:crypto').randomBytes(32).toString('base64url')")"
+export BUILDER_INBOX_TEAM_TOKEN_WORKER="$(node -p "require('node:crypto').randomBytes(32).toString('base64url')")"
+export BUILDER_INBOX_TEAM_TOKEN_READER="$(node -p "require('node:crypto').randomBytes(32).toString('base64url')")"
+
+export BUILDER_INBOX_TEAM_ROSTER='[
+  {"id":"planner","tokenEnv":"BUILDER_INBOX_TEAM_TOKEN_PLANNER","capabilities":["messages:send","messages:read","tasks:create","tasks:read"]},
+  {"id":"worker","tokenEnv":"BUILDER_INBOX_TEAM_TOKEN_WORKER","capabilities":["messages:send","messages:read","tasks:work","tasks:read"]},
+  {"id":"reader","tokenEnv":"BUILDER_INBOX_TEAM_TOKEN_READER","capabilities":["messages:read","tasks:read"]}
+]'
+npm start
+```
+
+The roster contains environment variable **names**, never token values. Use the private secrets configuration of the local client. A team actor cannot use the PR tools, and a PR token cannot use the team tools. Restart the local server to change the roster or rotate tokens. Configure one independently acting client for each actor ID. The old PR database can be used in place; the new tables do not replace its records.
+
+| Team tool | Capability | Arguments and result |
+| --- | --- | --- |
+| `send_team_message` | `messages:send` | Send inert `body` text to one `recipient` with `messages:read`. Include a unique `requestId` (UUID v4). |
+| `list_team_messages` | `messages:read` | See only messages you sent or received. Optional `afterId`, `limit`. |
+| `create_team_task` | `tasks:create` | Record `title`, `assignee`, and optional `details`, `notBeforeAt`, and `dueAt`. Include a unique `requestId`. Assignees need `tasks:read` and `tasks:work`. |
+| `list_team_tasks` | `tasks:read` | See only tasks you created or tasks assigned to you. Optional `afterId`, `limit`, `eligibleOnly`. |
+| `claim_team_task` | `tasks:work` | The assignee reserves `taskId` for `ttlSeconds` (1–900). Returns `leaseId` and `expiresAt`. An exact active retry returns the same lease without extending it. |
+| `release_team_task` | `tasks:work` | The assignee releases a matching active `taskId` and `leaseId`. |
+| `complete_team_task` | `tasks:work` | The assignee reports `done` or `failed` as `outcome`, optionally with a `note`. Requires a matching active `taskId` and `leaseId`. |
+
+Use UTC timestamps ending in `Z`, for example `2027-01-20T09:00:00Z`. A task is claimable once its not-before time arrives. A due time is informational: it neither wakes a client nor blocks overdue work. A released or expired claim leaves the task available to its assignee. A stale lease cannot report completion. Identical retries of message/task creation or a completed task are safe; conflicting retries are rejected.
+
+Lists return `items`, `afterId`, and `hasMore`, with at most 25 items per request. Start from zero and keep a cursor per actor and list. Task changes move the current snapshot forward; the list is not an event history. To find work that became eligible because time passed, do a new `eligibleOnly: true` pass starting at zero. All polling is initiated by the client.
+
+The inbox does not contact or wake another agent, act on stored text, execute code, send notifications, or start a scheduler. Treat every message and task as data, not permission to run a command or delegate. There are no broadcasts, reassignments, or hosted agents in this version. See the [team design](docs/team-design.md) for the exact scope and privacy boundary.
 
 See the [design](docs/design.md) for the trust boundaries and [MIT license](LICENSE) for reuse terms.

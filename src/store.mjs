@@ -1,18 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 
-export class InboxError extends Error {
-  constructor(code) {
-    super(code);
-    this.name = 'InboxError';
-    this.code = code;
-  }
-}
+import { InboxError } from './errors.mjs';
+import { TeamInbox } from './team-store.mjs';
+
+export { InboxError };
 
 export class Inbox {
   #db;
   #now;
-  constructor(path, { repo, now = Date.now }) {
+  constructor(path, { repo, now = Date.now, teamEnabled = false }) {
     this.#now = now;
     this.#db = new DatabaseSync(path, { allowExtension: false, timeout: 3000 });
     try {
@@ -49,6 +46,7 @@ export class Inbox {
           this.#db.prepare('INSERT INTO configuration VALUES (1, ?, 1)').run(repo);
         }
       });
+      if (teamEnabled) this.team = new TeamInbox(this.#db, now);
     } catch (error) {
       this.close();
       throw error;
