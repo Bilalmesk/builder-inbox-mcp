@@ -1,0 +1,75 @@
+# Builder Inbox MCP
+
+A local MCP inbox for PR handoffs. A builder records the exact commit it tested. A reviewer acknowledges that report and records a verdict on the same commit. Either can claim the PR briefly so two people do not work on different revisions at once.
+
+This is a **PR workflow pilot**. It does not open, edit, review, or merge GitHub PRs, inspect CI, execute instructions, or run work in the background. It has no GitHub credentials. A CI link is saved as text and is never opened or treated as proof.
+
+## Run it locally
+
+Use Node.js 24.15+ (24.x) and a POSIX account that owns a private local directory. The CLI was tested on Linux and rejects Windows accounts rather than assuming their ACLs are private.
+
+```sh
+npm ci --ignore-scripts
+npm test
+
+# Replace this example with the one repository this inbox should track.
+export BUILDER_INBOX_REPO=example-org/example-repo
+
+# Generate these once for a local setup. Give each client only its own token.
+export BUILDER_INBOX_DOT_TOKEN="$(node -p "require('node:crypto').randomBytes(32).toString('base64url')")"
+export BUILDER_INBOX_BUILDER_TOKEN="$(node -p "require('node:crypto').randomBytes(32).toString('base64url')")"
+npm start
+```
+
+Connect a **local** MCP client that supports custom Authorization headers and JSON Streamable HTTP to `http://127.0.0.1:8765/mcp`. Configure `Authorization: Bearer <token>` using the secret for that client's role. Use the client's private secret configuration; don't paste tokens into chats, prompts, or committed config. The tests run the official MCP client in both roles with generated credentials.
+
+| Environment variable | Purpose |
+| --- | --- |
+| `BUILDER_INBOX_REPO` | Required GitHub `OWNER/REPO`. The database is bound to this repo. |
+| `BUILDER_INBOX_DOT_TOKEN` | Required reviewer secret: one 32-byte, unpadded base64url token. |
+| `BUILDER_INBOX_BUILDER_TOKEN` | Required independent builder secret in the same format. |
+| `BUILDER_INBOX_PORT` | Defaults to 8765; `0` picks a free local port and prints it. |
+| `BUILDER_INBOX_DATA_DIR` | Defaults to `~/.builder-inbox`. Use an absolute path with no symlinks, under trusted ancestors. |
+
+## Tools
+
+| Tool | Role | Purpose |
+| --- | --- | --- |
+| `submit_handoff` | Builder | Record immutable evidence for one PR and full head SHA. |
+| `list_handoffs` | Both | Read reports, acknowledgments, verdicts, and active PR claims. Filters: `pr`, `headSha`, `limit`, `beforeId`. |
+| `acknowledge_handoff` | Reviewer | Record receipt of a report. Acknowledgment is not approval. |
+| `record_review` | Reviewer | After acknowledgment, store one `ready`, `changes_requested`, or `blocked` verdict and an optional note. |
+| `claim_handoff` | Both | Claim one exact head for 1–900 seconds using `ttlSeconds`. Only one active claim is allowed across all heads of a PR. |
+| `release_claim` | Both | Release a matching claim using the role and exact PR, head, and `leaseId`. |
+
+The reviewer role is named `dot` in API results. All writes address a positive integer `pr` and lowercase, full 40-character `headSha`. The server uses these identifiers as supplied; it does not verify them against GitHub. For a handoff, also supply `baseSha`, `testedTreeSha`, `ciUrl`, and at least one terminal check. An example shape, with synthetic values:
+
+```json
+{
+  "pr": 42,
+  "headSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "baseSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "testedTreeSha": "cccccccccccccccccccccccccccccccccccccccc",
+  "ciUrl": "https://github.com/example-org/example-repo/actions/runs/123456",
+  "checks": [
+    { "name": "unit", "status": "passed" },
+    { "name": "packaging", "status": "skipped" }
+  ],
+  "knownRisk": "Packaging was not tested in this run."
+}
+```
+
+Check statuses are `passed`, `failed`, or `skipped`. Wait for the checks you plan to report to finish. Once sent, the evidence for that head is frozen: identical retries are safe, a new commit gets a new report, and corrections for the same head are handled outside the inbox. A verdict is a private record, not merge clearance. Treat every note and link as untrusted data.
+
+A repeat claim from the same role on the same head returns the active lease without extending it. Another head or role must wait or ask the owner to release it. On expiry, a new lease can be acquired. The old lease cannot release its replacement. Lease times are Unix milliseconds and use the host clock; a backward clock jump may delay expiry. Release explicitly if the host clock was reset.
+
+## Privacy and limits
+
+- The server listens only on IPv4 loopback. It validates Host and Origin and rejects forwarded and session headers. Do not expose it through a public URL, reverse proxy, tunnel, or port forward.
+- SQLite retains reports, review records, and claims locally. The CLI checks private ownership and permissions for the data directory and files; it does not encrypt the database. Only run it on a host you trust. Keep the data directory out of source control and shared storage.
+- Each token identifies exactly one role. Use one independently acting client per role; clients sharing a token are treated as the same actor. Both roles can read this repo's inbox. The server does not log tokens or request bodies. This is not a defense against someone with access to the same OS account.
+- No hosted Dot or builder connection, OAuth, TLS, or remote deployment is included or verified. Local SDK clients are the tested entry point.
+
+Future: private project messages and a multi-agent task queue with due times; no remote command execution.
+
+See the [design](docs/design.md) for the trust boundaries and [MIT license](LICENSE) for reuse terms.

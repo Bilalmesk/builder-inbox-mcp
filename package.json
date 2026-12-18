@@ -1,0 +1,27 @@
+{
+  "name": "builder-inbox-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A loopback-only MCP inbox for exact-head review handoffs.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=24.15.0 <25"
+  },
+  "scripts": {
+    "start": "node src/main.mjs",
+    "test": "node --test test/*.test.mjs",
+    "check": "node --check src/main.mjs && node --check src/server.mjs && node --check src/store.mjs && node --check src/contract.mjs"
+  },
+  "files": [
+    "src",
+    "docs",
+    "test",
+    "README.md",
+    "LICENSE"
+  ],
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "zod": "4.6.7"
+  }
+}
