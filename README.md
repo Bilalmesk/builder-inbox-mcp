@@ -95,7 +95,7 @@ The roster contains environment variable **names**, never token values. Use the 
 | `list_team_messages` | `messages:read` | See only messages you sent or received. Optional `afterId`, `limit`. |
 | `create_team_task` | `tasks:create` | Record `title`, `assignee`, and optional `details`, `notBeforeAt`, and `dueAt`. Include a unique `requestId`. Assignees need `tasks:read` and `tasks:work`. |
 | `list_team_tasks` | `tasks:read` | See only tasks you created or tasks assigned to you. Optional `afterId`, `limit`, `eligibleOnly`. |
-| `claim_team_task` | `tasks:work` | The assignee reserves `taskId` for `ttlSeconds` (1–900). Returns `leaseId` and `expiresAt`. An exact active retry returns the same lease without extending it. |
+| `claim_team_task` | `tasks:work` | The assignee reserves `taskId` with a fresh UUIDv4 `requestId` for `ttlSeconds` (1–900). It returns `leaseId` and `expiresAt`. Retry the same active request with the same ID; a different run gets `already_claimed`. |
 | `release_team_task` | `tasks:work` | The assignee releases a matching active `taskId` and `leaseId`. |
 | `complete_team_task` | `tasks:work` | The assignee reports `done` or `failed` as `outcome`, optionally with a `note`. Requires a matching active `taskId` and `leaseId`. |
 
@@ -106,3 +106,34 @@ Lists return `items`, `afterId`, and `hasMore`, with at most 25 items per reques
 The inbox does not contact or wake another agent, act on stored text, execute code, send notifications, or start a scheduler. Treat every message and task as data, not permission to run a command or delegate. There are no broadcasts, reassignments, or hosted agents in this version. See the [team design](docs/team-design.md) for the exact scope and privacy boundary.
 
 See the [design](docs/design.md) for the trust boundaries and [MIT license](LICENSE) for reuse terms.
+
+### Try a build-and-review handoff locally
+
+Run the three-role scenario using the repository’s dependency versions:
+
+```sh
+npm ci --ignore-scripts
+node --test --test-name-pattern='without duplicate work' test/team-http.test.mjs
+```
+
+The scenario uses simulated MCP clients, a synthetic task and an in-memory
+inbox. The planner records a build assignment. The builder and a second run
+using its identity compete for the task; only one distinct claim receives the
+lease. The planner reads the result and assigns the review separately. The
+reviewer cannot read the build assignment. No client executes a build or
+review from task text.
+
+Assign one credential per participant. Generate a fresh random claim request
+ID per run and preserve it only to retry that active request; don't share it
+between concurrent runs. A matching retry never extends the existing lease.
+Do not retry an old claim after expiry or release: the server can issue a new
+lease when none is active. A lease does not guarantee exactly-once external work: after expiry a new run
+can claim, so independently make external side effects idempotent. Store and
+treat messages as untrusted data.
+
+When upgrading the local inbox, stop all old server instances and back up the
+database first. An older team server cannot open the migrated team database. Update
+team task clients to pass `requestId`; clients of the separate exact-PR tools
+do not change. An existing team lease stays valid for its original holder
+until it ends, but the upgraded server does not reissue that lease. This does
+not connect ChatGPT accounts, host the inbox, or expand access to local files.

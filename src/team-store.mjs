@@ -17,7 +17,8 @@ export class TeamInbox {
         ) STRICT;
         INSERT INTO team_schema VALUES (1, 1) ON CONFLICT (id) DO NOTHING;
       `);
-      if (db.prepare('SELECT version FROM team_schema WHERE id = 1').get().version !== 1) {
+      const { version } = db.prepare('SELECT version FROM team_schema WHERE id = 1').get();
+      if (version !== 1 && version !== 2) {
         throw new InboxError('unsupported_team_schema');
       }
       db.exec(`
@@ -63,6 +64,10 @@ export class TeamInbox {
           UNIQUE (actor, kind, seq)
         ) STRICT;
       `);
+      if (version === 1) {
+        db.exec('ALTER TABLE team_tasks ADD COLUMN claim_request TEXT');
+        db.exec('UPDATE team_schema SET version = 2 WHERE id = 1');
+      }
     });
   }
 
@@ -178,18 +183,20 @@ export class TeamInbox {
     return row;
   }
 
-  claimTask(actor, { taskId, ttlSeconds }) {
+  claimTask(actor, { taskId, requestId, ttlSeconds }) {
     return this.#write(() => {
       const row = this.#assigned(actor, taskId);
       const now = this.#now();
       if (row.completed !== null) throw new InboxError('task_completed');
       if (row.not_before !== null && row.not_before > now) throw new InboxError('not_yet_eligible');
       if (row.expires !== null && row.expires > now) {
+        if (row.claim_request !== requestId) throw new InboxError('already_claimed');
         return { taskId, leaseId: row.lease, expiresAt: iso(row.expires) };
       }
       const leaseId = randomUUID();
       const expires = now + ttlSeconds * 1000;
-      this.#db.prepare('UPDATE team_tasks SET lease = ?, expires = ? WHERE id = ?').run(leaseId, expires, taskId);
+      this.#db.prepare('UPDATE team_tasks SET lease = ?, expires = ?, claim_request = ? WHERE id = ?')
+        .run(leaseId, expires, requestId, taskId);
       this.#publish('task', taskId, row.creator, actor);
       return { taskId, leaseId, expiresAt: iso(expires) };
     });
@@ -201,7 +208,7 @@ export class TeamInbox {
       if (row.completed !== null) throw new InboxError('task_completed');
       if (row.expires === null || row.expires <= this.#now()) return { released: false };
       if (row.lease !== leaseId) throw new InboxError('lease_not_active');
-      this.#db.prepare('UPDATE team_tasks SET lease = NULL, expires = NULL WHERE id = ?').run(taskId);
+      this.#db.prepare('UPDATE team_tasks SET lease = NULL, expires = NULL, claim_request = NULL WHERE id = ?').run(taskId);
       this.#publish('task', taskId, row.creator, actor);
       return { released: true };
     });
@@ -221,7 +228,7 @@ export class TeamInbox {
       }
       this.#db.prepare(`
         UPDATE team_tasks SET completed = ?, outcome = ?, completion_note = ?, completion_lease = ?,
-          lease = NULL, expires = NULL WHERE id = ?
+          lease = NULL, expires = NULL, claim_request = NULL WHERE id = ?
       `).run(now, outcome, note, leaseId, taskId);
       this.#publish('task', taskId, row.creator, actor);
       return { taskId, completedAt: iso(now) };

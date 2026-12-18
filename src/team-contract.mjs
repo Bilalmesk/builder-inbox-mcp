@@ -48,7 +48,7 @@ export const teamSchema = {
     notBeforeAt: utc.optional(), dueAt: utc.optional(),
   }),
   listTasks: z.strictObject({ ...page, eligibleOnly: z.boolean().default(false) }),
-  claim: z.strictObject({ ...taskKey, ttlSeconds: z.int().min(1).max(900) }),
+  claim: z.strictObject({ ...taskKey, ...createKey, ttlSeconds: z.int().min(1).max(900) }),
   release: z.strictObject(lease),
   complete: z.strictObject({ ...lease, outcome: z.enum(['done', 'failed']), note: text(1200).optional() }),
 };

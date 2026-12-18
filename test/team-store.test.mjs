@@ -59,18 +59,19 @@ test('only the assignee can claim a visible, due-eligible task; due time does no
   const { taskId } = result;
   assert.deepEqual(s.listTasks(observer, page).items, []);
   assert.deepEqual(s.listTasks(worker, { ...page, eligibleOnly: true }).items, []);
-  assert.throws(() => s.claimTask(planner, { taskId, ttlSeconds: 1 }), { code: 'not_assignee' });
-  assert.throws(() => s.claimTask(observer, { taskId, ttlSeconds: 1 }), { code: 'not_found' });
-  assert.throws(() => s.claimTask(worker, { taskId, ttlSeconds: 1 }), { code: 'not_yet_eligible' });
+  assert.throws(() => s.claimTask(planner, { taskId, requestId: randomUUID(), ttlSeconds: 1 }), { code: 'not_assignee' });
+  assert.throws(() => s.claimTask(observer, { taskId, requestId: randomUUID(), ttlSeconds: 1 }), { code: 'not_found' });
+  assert.throws(() => s.claimTask(worker, { taskId, requestId: randomUUID(), ttlSeconds: 1 }), { code: 'not_yet_eligible' });
   at(350);
   const offered = s.listTasks(worker, { ...page, eligibleOnly: true });
   assert.equal(offered.items[0].creator, planner);
   assert.equal(offered.items[0].assignee, worker);
   assert.equal(offered.items[0].notBeforeAt, new Date(200).toISOString());
   assert.equal(offered.items[0].dueAt, new Date(300).toISOString());
-  const leased = s.claimTask(worker, { taskId, ttlSeconds: 1 });
+  const requestId = randomUUID();
+  const leased = s.claimTask(worker, { taskId, requestId, ttlSeconds: 1 });
   assert.equal(leased.expiresAt, new Date(1350).toISOString());
-  assert.deepEqual(s.claimTask(worker, { taskId, ttlSeconds: 8 }), leased);
+  assert.deepEqual(s.claimTask(worker, { taskId, requestId, ttlSeconds: 1 }), leased);
   assert.deepEqual(s.listTasks(worker, { ...page, eligibleOnly: true }).items, []);
   const changed = s.listTasks(planner, { ...page, afterId: 1 });
   assert.equal(changed.items[0].status, 'claimed');
@@ -80,9 +81,9 @@ test('only the assignee can claim a visible, due-eligible task; due time does no
 test('stale leases cannot release or complete a successor; completion is immutable and retryable', t => {
   const { s, at } = setup(t);
   const { taskId } = s.createTask(planner, task({ notBeforeMs: null }));
-  const initial = s.claimTask(worker, { taskId, ttlSeconds: 1 });
+  const initial = s.claimTask(worker, { taskId, requestId: randomUUID(), ttlSeconds: 1 });
   at(1100);
-  const replacement = s.claimTask(worker, { taskId, ttlSeconds: 2 });
+  const replacement = s.claimTask(worker, { taskId, requestId: randomUUID(), ttlSeconds: 2 });
   assert.notEqual(initial.leaseId, replacement.leaseId);
   assert.throws(() => s.releaseTask(worker, initial), { code: 'lease_not_active' });
   const done = { taskId, leaseId: replacement.leaseId, outcome: 'done', note: 'Reviewed locally.' };
@@ -93,7 +94,7 @@ test('stale leases cannot release or complete a successor; completion is immutab
   assert.deepEqual(s.completeTask(worker, done), completed);
   assert.throws(() => s.completeTask(worker, { ...done, note: 'changed' }), { code: 'conflict' });
   assert.throws(() => s.completeTask(worker, { ...done, leaseId: initial.leaseId }), { code: 'lease_not_active' });
-  assert.throws(() => s.claimTask(worker, { taskId, ttlSeconds: 1 }), { code: 'task_completed' });
+  assert.throws(() => s.claimTask(worker, { taskId, requestId: randomUUID(), ttlSeconds: 1 }), { code: 'task_completed' });
   const item = s.listTasks(planner, page).items[0];
   assert.equal(item.status, 'completed');
   assert.deepEqual(item.completion, {
@@ -101,7 +102,7 @@ test('stale leases cannot release or complete a successor; completion is immutab
   });
   assert.equal(JSON.stringify(item).includes(replacement.leaseId), false);
   const releaseTarget = s.createTask(planner, task({ notBeforeMs: null, dueMs: null }));
-  const active = s.claimTask(worker, { taskId: releaseTarget.taskId, ttlSeconds: 1 });
+  const active = s.claimTask(worker, { taskId: releaseTarget.taskId, requestId: randomUUID(), ttlSeconds: 1 });
   assert.deepEqual(s.releaseTask(worker, active), { released: true });
   assert.deepEqual(s.releaseTask(worker, active), { released: false });
 });
@@ -138,7 +139,7 @@ test('an existing v1 SQLite inbox including receipts/claims survives additive st
   assert.equal(reopened.team.listTasks(worker, page).afterId, 1);
 });
 
-test('independent connections racing to claim one task get one active lease, not two', async t => {
+test('independent runs racing for one task get one winner and cannot read its lease', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'team-race-'));
   const path = join(dir, 'inbox.db');
   const inbox = new Inbox(path, { repo, teamEnabled: true });
@@ -149,7 +150,7 @@ test('independent connections racing to claim one task get one active lease, not
     const gate = new SharedArrayBuffer(4);
     const replies = Array.from({ length: 2 }, () => new Promise((resolve, reject) => {
       const thread = new Worker(new URL('./helpers/team-race-worker.mjs', import.meta.url), {
-        workerData: { path, repo, gate, worker, taskId },
+        workerData: { path, repo, gate, worker, taskId, requestId: randomUUID() },
       });
       handles.push(thread);
       thread.once('error', reject);
@@ -161,12 +162,35 @@ test('independent connections racing to claim one task get one active lease, not
       });
     }));
     const outcomes = await Promise.all(replies);
-    assert.deepEqual(outcomes[0], outcomes[1], 'same actor retries see the same lease');
-    assert.ok(outcomes[0].leaseId);
+    assert.deepEqual(outcomes.map(outcome => outcome.code ?? 'winner').sort(), ['already_claimed', 'winner']);
+    assert.ok(outcomes.find(outcome => !outcome.code).leaseId);
     assert.equal(inbox.team.listTasks(worker, page).afterId, 2, 'one claim event');
   } finally {
     await Promise.all(handles.map(handle => handle.terminate()));
     inbox.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('upgrading the team schema preserves an old lease without disclosing it to a new claim', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'team-old-lease-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'inbox.db');
+  const first = new Inbox(path, { repo, teamEnabled: true, now: () => 100 });
+  const { taskId } = first.team.createTask(planner, task({ notBeforeMs: null, dueMs: null }));
+  const current = first.team.claimTask(worker, { taskId, requestId: randomUUID(), ttlSeconds: 30 });
+  first.close();
+  const db = new DatabaseSync(path);
+  db.exec('ALTER TABLE team_tasks DROP COLUMN claim_request; UPDATE team_schema SET version = 1 WHERE id = 1');
+  db.close();
+
+  const migrated = new Inbox(path, { repo, teamEnabled: true, now: () => 100 });
+  t.after(() => migrated.close());
+  const input = { taskId, requestId: randomUUID(), ttlSeconds: 30 };
+  assert.equal(migrated.team.listTasks(worker, page).items[0].status, 'claimed');
+  assert.throws(() => migrated.team.claimTask(worker, input), { code: 'already_claimed' });
+  assert.deepEqual(migrated.team.releaseTask(worker, current), { released: true });
+  const replacement = migrated.team.claimTask(worker, input);
+  assert.notEqual(replacement.leaseId, current.leaseId);
+  assert.deepEqual(migrated.team.claimTask(worker, input), replacement);
 });
