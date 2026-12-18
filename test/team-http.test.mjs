@@ -111,16 +111,16 @@ test('team tasks keep creator and assignee separate, with typed UTC eligibility 
   assert.equal(ordinary.items[0].notBeforeAt, '2099-05-06T13:00:00.000Z');
   assert.equal(ordinary.items[0].dueAt, args.dueAt);
   assert.deepEqual(value(await call(observer, 'list_team_tasks')).items, []);
-  await denied(observer, 'claim_team_task', { taskId, ttlSeconds: 1 }, 'not_found');
-  await denied(worker, 'claim_team_task', { taskId, ttlSeconds: 1 }, 'not_yet_eligible');
-  await denied(worker, 'claim_team_task', { taskId, ttlSeconds: 1, assignee: 'observer' });
+  await denied(observer, 'claim_team_task', { taskId, requestId: randomUUID(), ttlSeconds: 1 }, 'not_found');
+  await denied(worker, 'claim_team_task', { taskId, requestId: randomUUID(), ttlSeconds: 1 }, 'not_yet_eligible');
+  await denied(worker, 'claim_team_task', { taskId, requestId: randomUUID(), ttlSeconds: 1, assignee: 'observer' });
   assert.deepEqual(value(await call(worker, 'list_team_tasks', { eligibleOnly: true })).items, []);
   f.at('2099-05-06T13:00:00Z');
   assert.equal(value(await call(worker, 'list_team_tasks', { eligibleOnly: true })).items[0].taskId, taskId);
-  const original = value(await call(worker, 'claim_team_task', { taskId, ttlSeconds: 2 }));
+  const original = value(await call(worker, 'claim_team_task', { taskId, requestId: randomUUID(), ttlSeconds: 2 }));
   f.at('2099-05-06T13:00:02Z');
   await denied(worker, 'complete_team_task', { taskId, leaseId: original.leaseId, outcome: 'done' }, 'lease_not_active');
-  const current = value(await call(worker, 'claim_team_task', { taskId, ttlSeconds: 2 }));
+  const current = value(await call(worker, 'claim_team_task', { taskId, requestId: randomUUID(), ttlSeconds: 2 }));
   assert.notEqual(current.leaseId, original.leaseId);
   await denied(observer, 'complete_team_task', { taskId, leaseId: current.leaseId, outcome: 'done' }, 'not_found');
   await denied(worker, 'release_team_task', { taskId, leaseId: original.leaseId }, 'lease_not_active');
@@ -187,7 +187,7 @@ test('UUID aliases cannot create duplicate requests or evade exact task and leas
   }));
   assert.equal(createdAgain.created, false);
   assert.equal(createdAgain.taskId, created.taskId);
-  const claim = value(await call(worker, 'claim_team_task', { taskId: created.taskId.toUpperCase(), ttlSeconds: 20 }));
+  const claim = value(await call(worker, 'claim_team_task', { taskId: created.taskId.toUpperCase(), requestId: randomUUID(), ttlSeconds: 20 }));
   assert.equal(claim.taskId, created.taskId);
   const done = { taskId: claim.taskId, leaseId: claim.leaseId, outcome: 'done' };
   const completion = value(await call(worker, 'complete_team_task', {
@@ -229,7 +229,7 @@ test('well-formed Unicode persists exactly and raw escaped lone surrogates are r
   await denied(planner, 'create_team_task', { ...taskRequest, title: 'unpaired ' + String.fromCharCode(0xdc00) });
   await denied(planner, 'create_team_task', { ...taskRequest, details: String.fromCharCode(0xdc00) });
   const task = value(await call(planner, 'create_team_task', { ...taskRequest, details: positive.body }));
-  const claim = value(await call(worker, 'claim_team_task', { taskId: task.taskId, ttlSeconds: 20 }));
+  const claim = value(await call(worker, 'claim_team_task', { taskId: task.taskId, requestId: randomUUID(), ttlSeconds: 20 }));
   const finish = { taskId: task.taskId, leaseId: claim.leaseId, outcome: 'done', note: positive.body };
   await denied(worker, 'complete_team_task', { ...finish, note: String.fromCharCode(0xd800) });
   const complete = value(await call(worker, 'complete_team_task', finish));
@@ -238,4 +238,43 @@ test('well-formed Unicode persists exactly and raw escaped lone surrogates are r
   assert.equal(saved.title, taskRequest.title);
   assert.equal(saved.details, positive.body);
   assert.equal(saved.completion.note, positive.body);
+});
+
+test('planner, builder and reviewer hand off two stages without duplicate work or shared results', async t => {
+  const f = await harness(t);
+  const [planner, builder, builderRetry, reviewer] = await Promise.all([
+    f.connect(f.teamMembers[0].token), f.connect(f.teamMembers[1].token),
+    f.connect(f.teamMembers[1].token), f.connect(f.teamMembers[2].token),
+  ]);
+  const opened = value(await call(planner, 'create_team_task', {
+    requestId: randomUUID(), assignee: 'worker', title: 'Prepare the synthetic example',
+  }));
+  const taskId = opened.taskId;
+  const requests = [randomUUID(), randomUUID()].map(requestId => ({ taskId, requestId, ttlSeconds: 30 }));
+  const clients = [builder, builderRetry];
+  const results = await Promise.all(clients.map((client, i) => call(client, 'claim_team_task', requests[i])));
+  const winner = results.findIndex(x => !x.isError);
+  assert.notEqual(winner, -1);
+  const lease = value(results[winner]);
+  assert.equal(value(results[1 - winner]).code, 'already_claimed');
+  assert.deepEqual(value(await call(clients[winner], 'claim_team_task', requests[winner])), lease);
+  assert.deepEqual(value(await call(reviewer, 'list_team_tasks')).items, []);
+  await denied(reviewer, 'complete_team_task', { taskId, leaseId: lease.leaseId, outcome: 'done' }, 'not_found');
+  const result = { taskId, leaseId: lease.leaseId, outcome: 'done', note: 'Synthetic build passed.' };
+  const completed = value(await call(clients[winner], 'complete_team_task', result));
+  assert.deepEqual(value(await call(clients[winner], 'complete_team_task', result)), completed);
+  assert.equal(value(await call(planner, 'list_team_tasks')).items[0].completion.note, result.note);
+
+  const review = value(await call(planner, 'create_team_task', {
+    requestId: randomUUID(), assignee: 'observer', title: 'Review the synthetic example',
+  }));
+  await denied(builder, 'claim_team_task', { taskId: review.taskId, requestId: randomUUID(), ttlSeconds: 30 }, 'not_found');
+  const reviewLease = value(await call(reviewer, 'claim_team_task', {
+    taskId: review.taskId, requestId: randomUUID(), ttlSeconds: 30,
+  }));
+  assert.ok(value(await call(reviewer, 'complete_team_task', {
+    taskId: review.taskId, leaseId: reviewLease.leaseId, outcome: 'done', note: 'Synthetic review passed.',
+  })).completedAt);
+  assert.deepEqual(value(await call(planner, 'list_team_tasks')).items.map(item => item.status), ['completed', 'completed']);
+  assert.deepEqual(value(await call(builder, 'list_team_tasks')).items.map(item => item.taskId), [taskId]);
 });
