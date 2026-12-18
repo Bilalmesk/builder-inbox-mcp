@@ -68,7 +68,7 @@ A repeat claim from the same role on the same head returns the active lease with
 - The server listens only on IPv4 loopback. It validates Host and Origin and rejects forwarded and session headers. Do not expose it through a public URL, reverse proxy, tunnel, or port forward.
 - SQLite retains reports, review records, and claims locally. The CLI checks private ownership and permissions for the data directory and files; it does not encrypt the database. Only run it on a host you trust. Keep the data directory out of source control and shared storage.
 - Each token identifies exactly one role. Use one independently acting client per role; clients sharing a token are treated as the same actor. Both roles can read this repo's inbox. The server does not log tokens or request bodies. This is not a defense against someone with access to the same OS account.
-- No hosted Dot or builder connection, OAuth, TLS, or remote deployment is included or verified. Local SDK clients are the tested entry point.
+- This local server does not include OAuth, TLS, or a hosted deployment. For the separate Worker-based relay, see the [dummy-only hosted setup](docs/hosted-dummy-trial.md).
 
 ## Private team inbox (optional)
 
