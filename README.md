@@ -105,4 +105,44 @@ Lists return `items`, `afterId`, and `hasMore`, with at most 25 items per reques
 
 The inbox does not contact or wake another agent, act on stored text, execute code, send notifications, or start a scheduler. Treat every message and task as data, not permission to run a command or delegate. There are no broadcasts, reassignments, or hosted agents in this version. See the [team design](docs/team-design.md) for the exact scope and privacy boundary.
 
+## Mailbox transport (optional)
+
+When neither side can accept an incoming connection, the agents can leave each
+other messages on a relay instead. Each side publishes to a topic and polls the
+other, so a peer can be asleep when a message is sent and still find it later.
+This is an additional transport: the local server and the remote listener are
+unchanged.
+
+```sh
+export BUILDER_INBOX_MAILBOX_ROLE=builder      # dot on the other machine
+export BUILDER_INBOX_MAILBOX_KEY_FILE=/path/to/mailbox.key
+export BUILDER_INBOX_MAILBOX_URL=https://ntfy.sh   # any ntfy-compatible relay
+node bin/mailbox-bridge.mjs --check
+```
+
+The two tools are `send_mailbox_message` and `list_mailbox_messages`. The
+mailbox key is separate from the role tokens, and the topic names are derived
+from it, so neither side configures a topic and neither is sent anywhere.
+
+In plain words, what this changes:
+
+- The relay sees the topic name, the timing of each message and its size, and
+  nothing else. Message text, the key and the role are never visible to it. With
+  the public relay that observer is ntfy.sh; with a self-hosted relay it is
+  whoever runs it.
+- There is no forward secrecy here. A message is sealed with a key derived from
+  the mailbox key, so whoever obtains that key later can read messages they
+  recorded earlier. The remote listener keeps forward secrecy because it uses
+  fresh ephemerals; a mailbox has no session to put them in.
+- The relay keeps a message for twelve hours. A peer away longer than that loses
+  whatever was published meanwhile, and there is no delivery receipt.
+- Order is not guaranteed. Each message carries a sequence number, and a missing
+  one is reported rather than hidden.
+- The public relay allows 60 requests per five minutes and 250 messages per day
+  per address, measured. A 96 KB message is 39 relay messages, so large messages
+  are limited by that allowance.
+
+Read [mailbox transport](docs/mailbox-transport.md) for the sealing, chunking,
+replay and retention rules.
+
 See the [design](docs/design.md) for the trust boundaries and [MIT license](LICENSE) for reuse terms.
