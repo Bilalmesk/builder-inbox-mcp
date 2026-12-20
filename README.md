@@ -142,6 +142,11 @@ In plain words, what remote mode does not do:
   the whole boundary.
 - Traffic volume, timing, and the fact that the port exists are still visible.
   Use a firewall or the address allow list for those.
+- A client request is capped at 64 KiB and a reply at 1 MiB. An oversized frame
+  is refused by its sender, so one large call never ends the connection.
+- An idle session is closed after 120 seconds. The bridge keeps a quiet one
+  alive with a keepalive every 20 seconds, and
+  `BUILDER_INBOX_REMOTE_IDLE_SECONDS` changes the idle limit.
 - The bridge exits when its connection closes, so the client has to restart it.
 - Reach it directly. An HTTP reverse proxy, a TLS-terminating proxy, or a
   tunnel will break it.

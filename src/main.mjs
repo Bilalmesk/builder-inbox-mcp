@@ -67,6 +67,11 @@ function readRemote(env) {
   if (!/^\d{1,5}$/.test(rawPort) || rawPort.trim() !== rawPort || port < 1 || port > 65535) {
     throw new TypeError('Invalid remote port.');
   }
+  const rawIdle = env.BUILDER_INBOX_REMOTE_IDLE_SECONDS ?? '120';
+  const idle = Number(rawIdle);
+  if (!/^\d{1,4}$/.test(rawIdle) || idle < 30 || idle > 3600) {
+    throw new TypeError('Invalid remote idle timeout.');
+  }
   const rawAllow = env.BUILDER_INBOX_REMOTE_ALLOW;
   let allow;
   if (rawAllow !== undefined && rawAllow !== '') {
@@ -74,7 +79,7 @@ function readRemote(env) {
     if (entries.some(entry => isIP(entry) === 0)) throw new TypeError('Invalid remote allow list.');
     allow = [...new Set(entries.map(normalizeAddress))];
   }
-  return { host, port, allow };
+  return { host, port, allow, idleTimeoutMs: idle * 1000 };
 }
 
 try {

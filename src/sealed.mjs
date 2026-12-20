@@ -18,15 +18,20 @@ const MAC_BYTES = 32;
 const TAG_BYTES = 16;
 const NONCE_BYTES = 12;
 const SERVER_HELLO_BYTES = 4 + 1 + KEY_BYTES + MAC_BYTES;
-export const MAX_FRAME_BYTES = 65536;
+// One authoritative pair of caps. A sender may not write more than its peer
+// will buffer, and the receiver's buffer is sized from the cap it enforces.
+export const MAX_REQUEST_BYTES = 65536;
 export const MAX_REPLY_BYTES = 1048576;
+export const DEFAULT_IDLE_TIMEOUT_MS = 120000;
+export const DEFAULT_KEEPALIVE_MS = 20000;
+export const DEFAULT_FRAME_TIMEOUT_MS = 60000;
 const MAX_BUFFERED_BYTES = 8 * MAX_REPLY_BYTES;
-const BUFFER_BYTES = 4 + MAX_FRAME_BYTES + TAG_BYTES;
 const HELLO_LABEL = 'builder-inbox sealed hello v1';
 const CLIENT_LABEL = 'builder-inbox sealed client v1';
 const SERVER_LABEL = 'builder-inbox sealed server v1';
 const CLIENT_TO_SERVER = 'builder-inbox sealed client-to-server v1';
 const SERVER_TO_CLIENT = 'builder-inbox sealed server-to-client v1';
+const KEEPALIVE = 'keepalive';
 
 class SealedError extends Error {
   constructor(code) {
@@ -35,6 +40,8 @@ class SealedError extends Error {
     this.code = code;
   }
 }
+
+const bufferLimit = maxReceive => 4 + maxReceive + TAG_BYTES;
 
 const hkdf = (ikm, salt, info, length = 32) => Buffer.from(hkdfSync('sha256', ikm, salt, info, length));
 
@@ -95,6 +102,9 @@ function additionalData(header, direction, counter) {
   return Buffer.concat([header, value]);
 }
 
+const isControl = message => !Array.isArray(message) && typeof message === 'object'
+  && message !== null && Object.keys(message).length === 1 && message.control === KEEPALIVE;
+
 export function normalizeAddress(value) {
   if (typeof value !== 'string') return null;
   const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(value);
@@ -107,14 +117,16 @@ export function sealedUrl(host, port) {
 
 class Reader {
   #buffer = Buffer.alloc(0);
+  #limit;
   #closed = false;
   #wake = null;
 
-  constructor(socket) {
+  constructor(socket, limit) {
+    this.#limit = limit;
     socket.on('data', chunk => {
       if (this.#closed) return;
       this.#buffer = this.#buffer.length === 0 ? chunk : Buffer.concat([this.#buffer, chunk]);
-      if (this.#buffer.length > BUFFER_BYTES) return this.close();
+      if (this.#buffer.length > this.#limit) return this.close();
       this.#wake?.();
     });
     const stop = () => this.close();
@@ -165,13 +177,22 @@ class Connection {
   #sendDirection;
   #receiveDirection;
   #frameTimeoutMs;
+  #idleTimeoutMs;
+  #maxSend;
+  #maxReceive;
+  #keepaliveMs;
+  #timer;
   #closed = false;
   #sent = 0n;
   #received = 0n;
   onmessage;
+  oncontrol;
   onclose;
 
-  constructor(socket, reader, { sendKey, receiveKey, sendDirection, receiveDirection, frameTimeoutMs }) {
+  constructor(socket, reader, {
+    sendKey, receiveKey, sendDirection, receiveDirection,
+    frameTimeoutMs, idleTimeoutMs, maxSend, maxReceive, keepaliveMs,
+  }) {
     this.#socket = socket;
     this.#reader = reader;
     this.#sendKey = sendKey;
@@ -179,6 +200,10 @@ class Connection {
     this.#sendDirection = sendDirection;
     this.#receiveDirection = receiveDirection;
     this.#frameTimeoutMs = frameTimeoutMs;
+    this.#idleTimeoutMs = idleTimeoutMs;
+    this.#maxSend = maxSend;
+    this.#maxReceive = maxReceive;
+    this.#keepaliveMs = keepaliveMs;
   }
 
   get closed() { return this.#closed; }
@@ -186,7 +211,8 @@ class Connection {
   send(message) {
     if (this.#closed) throw new SealedError('closed');
     const plaintext = Buffer.from(JSON.stringify(message), 'utf8');
-    if (plaintext.length < 1 || plaintext.length > MAX_REPLY_BYTES) throw new SealedError('size');
+    // Refuse locally: a frame the peer would have to drop must never be written.
+    if (plaintext.length < 1 || plaintext.length > this.#maxSend) throw new SealedError('size');
     const header = Buffer.alloc(4);
     header.writeUInt32BE(plaintext.length, 0);
     const counter = this.#sent++;
@@ -204,21 +230,32 @@ class Connection {
   close() {
     if (this.#closed) return;
     this.#closed = true;
+    if (this.#timer) clearInterval(this.#timer);
     this.#reader.close();
     this.#socket.destroy();
     this.onclose?.();
   }
 
   listen() {
+    if (this.#keepaliveMs > 0) {
+      this.#timer = setInterval(() => {
+        try {
+          this.send({ control: KEEPALIVE });
+        } catch {
+          // The socket is gone; close() clears the timer.
+        }
+      }, this.#keepaliveMs);
+      this.#timer.unref?.();
+    }
     this.#pump().catch(() => {});
   }
 
   async #pump() {
     try {
       for (;;) {
-        const header = await this.#reader.read(4, 0);
+        const header = await this.#reader.read(4, this.#idleTimeoutMs);
         const length = header.readUInt32BE(0);
-        if (length < 1 || length > MAX_FRAME_BYTES) throw new SealedError('size');
+        if (length < 1 || length > this.#maxReceive) throw new SealedError('size');
         const body = await this.#reader.read(length + TAG_BYTES, this.#frameTimeoutMs);
         const counter = this.#received++;
         const decipher = createDecipheriv('aes-256-gcm', this.#receiveKey, nonce(counter),
@@ -238,6 +275,10 @@ class Connection {
           throw new SealedError('json');
         }
         if (!message || typeof message !== 'object' || Array.isArray(message)) throw new SealedError('json');
+        if (isControl(message)) {
+          this.oncontrol?.();
+          continue;
+        }
         this.onmessage?.(message);
       }
     } catch {
@@ -252,7 +293,9 @@ class Connection {
  * `listen()` to start reading; nothing is read before that.
  */
 export async function connectSealed({
-  host, port, role, key, handshakeTimeoutMs = 10000, frameTimeoutMs = 10000,
+  host, port, role, key,
+  handshakeTimeoutMs = 10000, frameTimeoutMs = DEFAULT_FRAME_TIMEOUT_MS,
+  idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS, keepaliveMs = DEFAULT_KEEPALIVE_MS,
 }) {
   const secret = typeof key === 'string' ? Buffer.from(key, 'base64url') : key;
   if (typeof host !== 'string' || !Number.isInteger(port) || port < 1 || port > 65535
@@ -263,7 +306,7 @@ export async function connectSealed({
   const socket = connect({ host, port });
   socket.setNoDelay(true);
   socket.setKeepAlive(true, 30000);
-  const reader = new Reader(socket);
+  const reader = new Reader(socket, bufferLimit(MAX_REPLY_BYTES));
   try {
     await new Promise((resolve, reject) => {
       socket.once('connect', resolve);
@@ -286,7 +329,9 @@ export async function connectSealed({
     const keys = sessionKeys(secret, shared, transcript(role, client.publicKey, serverPublic));
     return new Connection(socket, reader, {
       sendKey: keys.clientToServer, receiveKey: keys.serverToClient,
-      sendDirection: 0, receiveDirection: 1, frameTimeoutMs,
+      sendDirection: 0, receiveDirection: 1,
+      frameTimeoutMs, idleTimeoutMs, keepaliveMs,
+      maxSend: MAX_REQUEST_BYTES, maxReceive: MAX_REPLY_BYTES,
     });
   } catch (error) {
     socket.destroy();
@@ -301,68 +346,89 @@ export async function connectSealed({
  */
 export async function openSealedListener({
   host, port = 0, allow, lookupKey, onConnection,
-  handshakeTimeoutMs = 5000, frameTimeoutMs = 10000, maxConnections = 64,
+  handshakeTimeoutMs = 5000, frameTimeoutMs = DEFAULT_FRAME_TIMEOUT_MS,
+  idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
+  maxConnections = 64, maxPending = 16, maxPerAddress = 8,
 }) {
   if (typeof host !== 'string' || typeof lookupKey !== 'function' || typeof onConnection !== 'function') {
     throw new TypeError('Invalid sealed listener settings.');
   }
   const allowed = allow ? new Set(allow.map(normalizeAddress)) : null;
   let live = 0;
+  let pending = 0;
+  const addresses = new Map();
   const sockets = new Set();
 
   async function accept(socket) {
-    const reader = new Reader(socket);
-    const head = await reader.read(6, handshakeTimeoutMs);
-    if (!head.subarray(0, 4).equals(MAGIC) || head[4] !== VERSION) throw new SealedError('hello');
-    const roleLength = head[5];
-    if (roleLength < 1 || roleLength > ROLE_BYTES) throw new SealedError('hello');
-    const role = (await reader.read(roleLength, handshakeTimeoutMs)).toString('latin1');
-    if (!ROLE.test(role)) throw new SealedError('hello');
-    const clientPublic = Buffer.from(await reader.read(KEY_BYTES, handshakeTimeoutMs));
-    const clientMac = await reader.read(MAC_BYTES, handshakeTimeoutMs);
-    const secret = lookupKey(role);
-    const known = Buffer.isBuffer(secret) && secret.length === KEY_BYTES;
-    // An unknown role costs the same work as a wrong key, so the reply timing
-    // says nothing about which role names exist.
-    const base = helloKey(known ? secret : randomBytes(KEY_BYTES));
-    const proof = timingSafeEqual(helloMac(base, CLIENT_LABEL, role, clientPublic), clientMac);
-    if (!known || !proof) throw new SealedError('auth');
-    const server = ephemeral();
-    // Derive before replying, so a peer that sent an unusable key point gets silence.
-    const shared = sharedSecret(server.privateKey, clientPublic);
-    const keys = sessionKeys(secret, shared, transcript(role, clientPublic, server.publicKey));
-    socket.write(Buffer.concat([
-      MAGIC, Buffer.from([VERSION]), server.publicKey,
-      helloMac(base, SERVER_LABEL, role, clientPublic, server.publicKey),
-    ]));
-    const connection = new Connection(socket, reader, {
-      sendKey: keys.serverToClient, receiveKey: keys.clientToServer,
-      sendDirection: 1, receiveDirection: 0, frameTimeoutMs,
-    });
-    await onConnection(connection, role);
-    connection.listen();
+    const reader = new Reader(socket, bufferLimit(MAX_REQUEST_BYTES));
+    let authenticated = false;
+    try {
+      const head = await reader.read(6, handshakeTimeoutMs);
+      if (!head.subarray(0, 4).equals(MAGIC) || head[4] !== VERSION) throw new SealedError('hello');
+      const roleLength = head[5];
+      if (roleLength < 1 || roleLength > ROLE_BYTES) throw new SealedError('hello');
+      const role = (await reader.read(roleLength, handshakeTimeoutMs)).toString('latin1');
+      if (!ROLE.test(role)) throw new SealedError('hello');
+      const clientPublic = Buffer.from(await reader.read(KEY_BYTES, handshakeTimeoutMs));
+      const clientMac = await reader.read(MAC_BYTES, handshakeTimeoutMs);
+      const secret = lookupKey(role);
+      const known = Buffer.isBuffer(secret) && secret.length === KEY_BYTES;
+      // An unknown role costs the same work as a wrong key, so the reply timing
+      // says nothing about which role names exist.
+      const base = helloKey(known ? secret : randomBytes(KEY_BYTES));
+      const proof = timingSafeEqual(helloMac(base, CLIENT_LABEL, role, clientPublic), clientMac);
+      if (!known || !proof) throw new SealedError('auth');
+      const server = ephemeral();
+      // Derive before replying, so a peer that sent an unusable key point gets silence.
+      const shared = sharedSecret(server.privateKey, clientPublic);
+      const keys = sessionKeys(secret, shared, transcript(role, clientPublic, server.publicKey));
+      socket.write(Buffer.concat([
+        MAGIC, Buffer.from([VERSION]), server.publicKey,
+        helloMac(base, SERVER_LABEL, role, clientPublic, server.publicKey),
+      ]));
+      authenticated = true;
+      pending -= 1;
+      const connection = new Connection(socket, reader, {
+        sendKey: keys.serverToClient, receiveKey: keys.clientToServer,
+        sendDirection: 1, receiveDirection: 0,
+        frameTimeoutMs, idleTimeoutMs, keepaliveMs: 0,
+        maxSend: MAX_REPLY_BYTES, maxReceive: MAX_REQUEST_BYTES,
+      });
+      // A keepalive from the peer is answered so an idle session stays alive.
+      connection.oncontrol = () => connection.send({ control: KEEPALIVE });
+      await onConnection(connection, role);
+      connection.listen();
+    } finally {
+      if (!authenticated) pending -= 1;
+    }
   }
 
   const server = createServer({ allowHalfOpen: false }, socket => {
     socket.setNoDelay(true);
     socket.setKeepAlive(true, 30000);
-    if (allowed && !allowed.has(normalizeAddress(socket.remoteAddress))) {
+    const address = normalizeAddress(socket.remoteAddress) ?? '';
+    if (allowed && !allowed.has(address)) {
       socket.destroy();
       return;
     }
-    if (live >= maxConnections) {
+    if (live >= maxConnections || pending >= maxPending || (addresses.get(address) ?? 0) >= maxPerAddress) {
       socket.destroy();
       return;
     }
     live += 1;
+    pending += 1;
+    addresses.set(address, (addresses.get(address) ?? 0) + 1);
     sockets.add(socket);
     socket.once('close', () => {
       live -= 1;
+      const count = (addresses.get(address) ?? 1) - 1;
+      if (count > 0) addresses.set(address, count);
+      else addresses.delete(address);
       sockets.delete(socket);
     });
     accept(socket).catch(() => socket.destroy());
   });
-  server.maxConnections = maxConnections + 8;
+  server.maxConnections = maxConnections + maxPending + 8;
   try {
     await new Promise((resolve, reject) => {
       server.once('error', reject);

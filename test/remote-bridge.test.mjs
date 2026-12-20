@@ -112,3 +112,23 @@ test('the bridge exits when its connection closes so the client can restart it',
   assert.equal(await bridge.exited, 1);
   assert.match(bridge.errors(), /connection closed/);
 });
+
+test('an oversized request gets an error and the bridge keeps serving', async t => {
+  const f = await harness(t);
+  const bridge = run(f.env());
+  t.after(() => bridge.child.kill('SIGKILL'));
+  bridge.child.stdin.write(JSON.stringify({
+    jsonrpc: '2.0', id: 1, method: 'initialize',
+    params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'bridge-fixture', version: '1.0.0' } },
+  }) + '\n');
+  await until(() => reply(bridge.output(), 1) !== undefined);
+  bridge.child.stdin.write(JSON.stringify({
+    jsonrpc: '2.0', id: 2, method: 'tools/list', params: { pad: 'x'.repeat(70000) },
+  }) + '\n');
+  await until(() => reply(bridge.output(), 2) !== undefined);
+  assert.equal(reply(bridge.output(), 2).error.code, -32600);
+  bridge.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/list' }) + '\n');
+  await until(() => reply(bridge.output(), 3) !== undefined);
+  assert.equal(Array.isArray(reply(bridge.output(), 3).result.tools), true);
+  assert.equal(bridge.child.exitCode, null, 'the bridge is still running');
+});

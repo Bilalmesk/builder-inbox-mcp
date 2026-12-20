@@ -119,8 +119,15 @@ async function bridge(config) {
         }
         try {
           connection.send(message);
-        } catch {
-          fail('The inbox connection closed.');
+        } catch (error) {
+          if (error?.code !== 'size') fail('The inbox connection closed.');
+          // A request this bridge refuses locally still gets an answer, so one
+          // oversized call does not end the session.
+          if (message && typeof message === 'object' && message.id !== undefined) {
+            process.stdout.write(JSON.stringify({
+              jsonrpc: '2.0', id: message.id, error: { code: -32600, message: 'Request too large.' },
+            }) + '\n');
+          }
         }
       }
       index = buffer.indexOf('\n');

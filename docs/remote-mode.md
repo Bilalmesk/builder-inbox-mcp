@@ -62,8 +62,30 @@ AAD      = length:4 | direction:1 | counter:8
 
 A frame carries one JSON-RPC message. A counter is never reused because every
 connection gets new keys, and a frame whose counter is not the next one fails
-to authenticate. Inbound plaintext is capped at 64 KiB, replies at 1 MiB, and
-the handshake is capped at 102 bytes.
+to authenticate.
+
+Two size caps, and each sender and receiver pair uses the same number:
+
+| Direction | Largest plaintext | Sender | Receiver |
+| --- | --- | --- | --- |
+| client to server | 64 KiB | `send` refuses locally with a size error | frame length check, read buffer sized from the same cap |
+| server to client | 1 MiB | `send` refuses locally with a size error | frame length check, read buffer sized from the same cap |
+
+A sender never writes a frame its peer would have to drop, and a reply the
+client would refuse is reported to the caller instead of ending the
+connection. The handshake is capped at 102 bytes.
+
+Liveness and timeouts:
+
+| Limit | Default | Effect |
+| --- | --- | --- |
+| handshake | 5 s | a socket that has not proved a key is dropped |
+| frame body | 60 s | a frame that starts arriving must finish; a 1 MiB reply needs about 17 KB/s |
+| idle | 120 s | an authenticated connection with no frame in that window is closed |
+| keepalive | 20 s | the bridge sends a control frame and the server answers it, so a quiet session stays open |
+
+`BUILDER_INBOX_REMOTE_IDLE_SECONDS` sets the idle limit, from 30 to 3600. Keep
+it above the bridge's 20-second keepalive, which is why 30 is the floor.
 
 ## Threat model
 
@@ -79,9 +101,9 @@ or `test/remote-bridge.test.mjs` that shows it closed.
 | 5 | Someone steals a role key | That role until the key is replaced, and only that role | The role is derived from the key that authenticated. A dot key cannot submit handoffs, a builder key cannot record a verdict, a team key gets only its capabilities | `the sealed listener carries the builder and reviewer flow for its own roles`, `sealed team actors see only their own capabilities` |
 | 6 | Replay of a recorded session, or of one frame | No effect on stored state | Fresh ephemerals on both sides per connection, so old frames fail authentication under new keys. Inside a connection, the counter is part of the nonce and the AAD, so a repeated frame fails | `a recorded session cannot be replayed into the inbox`, `a frame replayed on its own connection is rejected and ends the connection` |
 | 7 | Tampering with a frame on the path | Nothing. The frame is dropped and the connection ends | GCM tag over the ciphertext with the length, direction, and counter as AAD | `a tampered frame is dropped and changes nothing` |
-| 8 | Oversized or malformed input | A closed socket, not a crash or a memory spike | Handshake capped at 102 bytes, inbound frames at 64 KiB, a bounded read buffer, a 5-second handshake timeout, a per-frame partial-read timeout, a bound on unread reply bytes, and a JSON object check before anything reaches the tool layer | `oversized and malformed frames are dropped without a reply and without stopping the listener`, `a frame that stops mid-body closes the connection`, `a handshake with an unusable key point is dropped without a reply`, `a frame whose plaintext is not a JSON object is rejected` |
+| 8 | Oversized or malformed input | A closed socket or a local error, not a crash, a memory spike, or a dropped session | One cap per direction shared by sender and receiver, a read buffer sized from the same constant, a 5-second handshake timeout, a 60-second frame-body timeout, a 120-second idle timeout, a bound on unread reply bytes, and a JSON object check before anything reaches the tool layer | `a reply larger than 60 KiB arrives intact over the sealed channel`, `a client cannot write a frame larger than the request cap`, `a reply above the reply cap is refused locally instead of killing the peer`, `oversized and malformed frames are dropped without a reply and without stopping the listener`, `a frame that stops mid-body closes the connection`, `a handshake with an unusable key point is dropped without a reply`, `a frame whose plaintext is not a JSON object is rejected` |
 | 9 | A role that is not Dot claims to be Dot | Nothing. The label is only a lookup hint | The server looks up the key for the named role and the MAC must verify under that key, over that role name. An unknown role, another role's key, or a proof made for a different role gets silence | `the sealed listener answers nothing to a peer that cannot prove a role key`, `a proof made for one role cannot be presented as another`, `sealed team actors see only their own capabilities` |
-| 10 | Connection flooding | Slower service, and a full accept queue if it is a real flood | 64 authenticated connections, a 5-second handshake timeout, silent drops, and the optional address allow list | `the optional allow list drops every other address` |
+| 10 | Connection flooding | Slower service, and a full accept queue if it is a real flood | 64 authenticated connections, a separate budget of 16 unauthenticated sockets, at most 8 connections per peer address, a 5-second handshake timeout, a 120-second idle timeout, silent drops, and the optional address allow list | `a per-address cap drops the excess and recovers when one closes`, `a budget for unauthenticated sockets keeps the listener serving`, `the optional allow list drops every other address` |
 | 11 | A key or message text in a log | Nothing. Startup prints the listen address only | No message bodies or keys in logs. Errors are static strings | `no key material or message text crosses the wire in the clear`, `actual CLI starts locally, accepts typed SDK operations, neither logs body nor tokens, and stores privately` |
 | 12 | A connection from an address you did not expect | Dropped before a byte is read | Optional `BUILDER_INBOX_REMOTE_ALLOW` list, exact match on the peer address | `the optional allow list drops every other address` |
 | 13 | Someone with access to the host itself | The inbox database, the keys in the process environment, and the server binary | Out of scope, and unchanged from loopback mode. Run it on a host you trust, with a private data directory | Not applicable |
@@ -114,6 +136,12 @@ watch it. None of that is a message, a key, or a way in.
 - The bridge exits when its connection closes, because a half-open bridge
   would silently fail every later call. The MCP client has to restart it. Most
   do this when a tool call fails.
+- An idle session depends on the keepalive. If the bridge stops answering, or
+  the server's idle limit is set below the 20-second keepalive, the connection
+  closes and the client has to restart the bridge. A single frame body has to
+  arrive within 60 seconds, which is about 17 KB/s for the largest reply.
+- A request larger than 64 KiB is refused by the bridge itself, with a JSON-RPC
+  error for that call. It is not forwarded.
 - The sealed listener must be reached directly. Do not put an HTTP reverse
   proxy, a TLS-terminating proxy, or a port forward in front of it: the
   protocol is not HTTP, and those proxies will break it. A raw TCP forward
@@ -139,6 +167,7 @@ export BUILDER_INBOX_REMOTE=1
 export BUILDER_INBOX_REMOTE_HOST=203.0.113.10     # the address to bind, required
 export BUILDER_INBOX_REMOTE_PORT=8766             # optional, this is the default
 export BUILDER_INBOX_REMOTE_ALLOW=198.51.100.7    # optional, exact peer addresses
+export BUILDER_INBOX_REMOTE_IDLE_SECONDS=120      # optional, 30 to 3600
 npm start
 ```
 

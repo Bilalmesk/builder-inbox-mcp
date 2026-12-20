@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { createHmac, generateKeyPairSync, hkdfSync, randomBytes } from 'node:crypto';
+import { createHmac, generateKeyPairSync, hkdfSync, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { request } from 'node:http';
 import { connect as netConnect, createServer as netServer } from 'node:net';
@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { connectSealed } from '../src/sealed.mjs';
+import { connectSealed, openSealedListener } from '../src/sealed.mjs';
 import { openServer } from '../src/server.mjs';
 import { tap } from './helpers/tap.mjs';
 
@@ -515,6 +515,8 @@ test('remote configuration fails closed without creating state or printing a key
     { BUILDER_INBOX_REMOTE: '1', BUILDER_INBOX_REMOTE_HOST: '127.0.0.1', BUILDER_INBOX_REMOTE_PORT: '0' },
     { BUILDER_INBOX_REMOTE: '1', BUILDER_INBOX_REMOTE_HOST: '127.0.0.1', BUILDER_INBOX_REMOTE_PORT: '8766/SENSITIVE' },
     { BUILDER_INBOX_REMOTE: '1', BUILDER_INBOX_REMOTE_HOST: '127.0.0.1', BUILDER_INBOX_REMOTE_ALLOW: '127.0.0.1,example.invalid' },
+    { BUILDER_INBOX_REMOTE: '1', BUILDER_INBOX_REMOTE_HOST: '127.0.0.1', BUILDER_INBOX_REMOTE_IDLE_SECONDS: '10' },
+    { BUILDER_INBOX_REMOTE: '1', BUILDER_INBOX_REMOTE_HOST: '127.0.0.1', BUILDER_INBOX_REMOTE_IDLE_SECONDS: '120/SENSITIVE' },
   ]) {
     const result = run(overrides);
     assert.equal(result.status, 1, JSON.stringify(overrides));
@@ -563,4 +565,140 @@ test('a frame whose plaintext is not a JSON object is rejected', async t => {
     assert.equal(dropped, true, JSON.stringify(payload));
     connection.close();
   }
+});
+
+async function until(check, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) return;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  throw new Error('timed out');
+}
+
+test('a reply larger than 60 KiB arrives intact over the sealed channel', async t => {
+  const teamMembers = [
+    { id: 'planner', token: token(), capabilities: ['messages:send', 'messages:read'] },
+    { id: 'worker', token: token(), capabilities: ['messages:read', 'tasks:read'] },
+  ];
+  const f = await harness(t, { teamMembers });
+  const planner = await start(await f.open('planner', teamMembers[0].token));
+  const worker = await start(await f.open('worker', teamMembers[1].token));
+  const body = 'مرحبا بالعالم '.repeat(200).slice(0, 2000);
+  for (let index = 0; index < 25; index += 1) {
+    await planner.tool('send_team_message', { requestId: randomUUID(), recipient: 'worker', body });
+  }
+  const page = await worker.tool('list_team_messages', { limit: 25 });
+  const messages = page.structuredContent.items;
+  assert.equal(messages.length, 25, 'a full page of 2,000-character bodies arrives');
+  assert.equal(messages[0].body, body);
+  assert.equal(Buffer.byteLength(JSON.stringify(messages), 'utf8') > 65536, true, 'the reply is past the request cap');
+});
+
+test('a client cannot write a frame larger than the request cap', async t => {
+  const f = await harness(t);
+  const connection = await connectSealed({ host: '127.0.0.1', port: f.port, role: 'dot', key: f.dotToken });
+  const dot = await start(connection);
+  assert.throws(() => connection.send({ jsonrpc: '2.0', method: 'x', params: { pad: 'x'.repeat(70000) } }),
+    error => error.code === 'size');
+  assert.equal((await dot.call('tools/list', {})).error, undefined, 'the connection still works after the refusal');
+});
+
+test('a reply above the reply cap is refused locally instead of killing the peer', async t => {
+  const dotToken = token();
+  const received = [];
+  let refused;
+  const listener = await openSealedListener({
+    host: '127.0.0.1', port: 0,
+    lookupKey: role => (role === 'dot' ? Buffer.from(dotToken, 'base64url') : undefined),
+    onConnection: async connection => {
+      connection.onmessage = message => received.push(message);
+      try {
+        connection.send({ pad: 'x'.repeat(2 * 1024 * 1024) });
+      } catch (error) {
+        refused = error.code;
+      }
+      connection.send({ ok: true });
+    },
+  });
+  t.after(() => listener.close());
+  const client = await connectSealed({ host: '127.0.0.1', port: listener.port, role: 'dot', key: dotToken });
+  const messages = [];
+  client.onmessage = message => messages.push(message);
+  client.listen();
+  await until(() => messages.length > 0);
+  assert.equal(refused, 'size');
+  assert.deepEqual(messages[0], { ok: true });
+  assert.equal(client.closed, false);
+  client.close();
+});
+
+test('an authenticated connection that sends nothing is closed at the idle timeout', async t => {
+  const dotToken = token();
+  const listener = await openSealedListener({
+    host: '127.0.0.1', port: 0, idleTimeoutMs: 300,
+    lookupKey: role => (role === 'dot' ? Buffer.from(dotToken, 'base64url') : undefined),
+    onConnection: async () => {},
+  });
+  t.after(() => listener.close());
+  const client = await connectSealed({
+    host: '127.0.0.1', port: listener.port, role: 'dot', key: dotToken, keepaliveMs: 0, idleTimeoutMs: 5000,
+  });
+  const closed = new Promise(resolve => client.onclose = () => resolve(true));
+  client.listen();
+  assert.equal(await Promise.race([closed, new Promise(resolve => setTimeout(() => resolve(false), 2000))]), true);
+});
+
+test('keepalives hold an idle connection open past the idle timeout', async t => {
+  const dotToken = token();
+  const listener = await openSealedListener({
+    host: '127.0.0.1', port: 0, idleTimeoutMs: 400,
+    lookupKey: role => (role === 'dot' ? Buffer.from(dotToken, 'base64url') : undefined),
+    onConnection: async connection => {
+      connection.onmessage = message => connection.send({ echo: message.echo });
+    },
+  });
+  t.after(() => listener.close());
+  const client = await connectSealed({
+    host: '127.0.0.1', port: listener.port, role: 'dot', key: dotToken,
+    keepaliveMs: 120, idleTimeoutMs: 5000,
+  });
+  const messages = [];
+  client.onmessage = message => messages.push(message);
+  client.listen();
+  await new Promise(resolve => setTimeout(resolve, 1500));
+  assert.equal(client.closed, false, 'the session outlived three idle windows');
+  client.send({ echo: 'still here' });
+  await until(() => messages.some(message => message.echo === 'still here'), 2000);
+  client.close();
+});
+
+test('a per-address cap drops the excess and recovers when one closes', async t => {
+  const f = await harness(t, { remote: { maxPerAddress: 2, maxConnections: 8 } });
+  const first = await f.open('dot', f.dotToken);
+  const second = await f.open('dot', f.dotToken);
+  await assert.rejects(connectSealed({ host: '127.0.0.1', port: f.port, role: 'dot', key: f.dotToken }));
+  first.close();
+  await new Promise(resolve => setTimeout(resolve, 200));
+  const third = await start(await f.open('dot', f.dotToken));
+  assert.equal((await third.call('tools/list', {})).error, undefined);
+  second.close();
+});
+
+test('a budget for unauthenticated sockets keeps the listener serving', async t => {
+  const f = await harness(t, { remote: { maxPending: 2, handshakeTimeoutMs: 4000 } });
+  const idle = [];
+  for (let index = 0; index < 2; index += 1) {
+    const socket = netConnect({ host: '127.0.0.1', port: f.port });
+    socket.on('error', () => {});
+    idle.push(socket);
+  }
+  await new Promise(resolve => setTimeout(resolve, 150));
+  await assert.rejects(connectSealed({ host: '127.0.0.1', port: f.port, role: 'dot', key: f.dotToken }),
+    'the pending budget is full');
+  idle[0].destroy();
+  await new Promise(resolve => setTimeout(resolve, 200));
+  const dot = await start(await f.open('dot', f.dotToken));
+  assert.equal((await dot.call('tools/list', {})).error, undefined, 'a freed slot serves a real client');
+  idle[1].destroy();
 });

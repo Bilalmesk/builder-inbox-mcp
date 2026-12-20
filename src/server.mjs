@@ -287,7 +287,8 @@ export async function openServer({ dotToken, builderToken, dbPath, repo, port = 
       sealed = await openSealedListener({
         host: remote.host, port: remote.port ?? 0, allow: remote.allow,
         handshakeTimeoutMs: remote.handshakeTimeoutMs, frameTimeoutMs: remote.frameTimeoutMs,
-        maxConnections: remote.maxConnections,
+        idleTimeoutMs: remote.idleTimeoutMs, maxConnections: remote.maxConnections,
+        maxPending: remote.maxPending, maxPerAddress: remote.maxPerAddress,
         lookupKey: keyFor,
         onConnection: async (connection, label) => {
           const mcp = buildMcp(repo, principalFor(label), roster, inbox);
