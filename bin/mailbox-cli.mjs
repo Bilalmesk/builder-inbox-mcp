@@ -8,6 +8,7 @@ const USAGE = [
   'Usage: node bin/mailbox-cli.mjs send <text>',
   '       node bin/mailbox-cli.mjs read [--wait SECONDS] [--limit N] [--json]',
   '       node bin/mailbox-cli.mjs check',
+  '       node bin/mailbox-cli.mjs conformance',
   '',
   'A plain command-line client for the mailbox, for trying a relay or a key',
   'without an MCP client. `send` publishes one message. `read` prints every',
@@ -16,7 +17,9 @@ const USAGE = [
   'up to six seconds for the first message and three seconds more, because a',
   'relay can take a moment to show what was just published; --no-wait asks once',
   'and returns. `check`',
-  'prints the derived topics and publishes nothing.',
+  'prints the derived topics and publishes nothing. `conformance` runs the',
+  'contract checks in this process against a local relay: no key, no network and',
+  'no other side needed, one line per check, and a non-zero exit on any failure.',
   '',
   'Environment:',
   '  BUILDER_INBOX_MAILBOX_ROLE      dot or builder (required)',
@@ -37,7 +40,15 @@ if (argv.length === 0 || argv.includes('--help') || argv.includes('-h')) {
 }
 
 const command = argv[0];
-if (!['send', 'read', 'check'].includes(command)) fail('Unknown command "' + command + '". Run with --help.');
+if (!['send', 'read', 'check', 'conformance'].includes(command)) {
+  fail('Unknown command "' + command + '". Run with --help.');
+}
+
+if (command === 'conformance') {
+  const { runConformance } = await import('./mailbox-conformance.mjs');
+  const result = await runConformance();
+  process.exit(result.failures.length === 0 ? 0 : 1);
+}
 
 const config = settings(process.env, fail);
 const relay = new Relay({ baseUrl: config.url });
