@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { schema, validRepo, validateHandoff } from './contract.mjs';
+import { openSealedListener } from './sealed.mjs';
 import { Inbox, InboxError } from './store.mjs';
 import { teamMembersSchema, teamSchema } from './team-contract.mjs';
 
@@ -14,8 +15,11 @@ const validToken = token => typeof token === 'string' && token.length === 43 && 
 const hash = value => createHash('sha256').update(value).digest();
 function authorization(dotToken, builderToken, teamMembers) {
   const principals = [
-    { digest: hash(dotToken), legacyRole: 'dot' },
-    { digest: hash(builderToken), legacyRole: 'builder' },
+    { digest: hash(dotToken), label: 'dot', key: Buffer.from(dotToken, 'base64url'), principal: { legacyRole: 'dot' } },
+    {
+      digest: hash(builderToken), label: 'builder', key: Buffer.from(builderToken, 'base64url'),
+      principal: { legacyRole: 'builder' },
+    },
   ];
   const roster = new Map();
   if (teamMembers !== undefined) {
@@ -29,9 +33,12 @@ function authorization(dotToken, builderToken, teamMembers) {
       seenTokens.add(token);
       const actor = { id, capabilities: new Set(capabilities) };
       roster.set(id, actor);
-      principals.push({ digest: hash(token), actor });
+      principals.push({
+        digest: hash(token), label: id, key: Buffer.from(token, 'base64url'), principal: { actor },
+      });
     }
   }
+  const labels = new Map(principals.map(entry => [entry.label, entry]));
   function identify(auth) {
     const match = /^Bearer ([A-Za-z0-9_-]{43})$/i.exec(auth ?? '');
     if (!match || !validToken(match[1])) return null;
@@ -40,9 +47,15 @@ function authorization(dotToken, builderToken, teamMembers) {
     for (const principal of principals) {
       if (timingSafeEqual(actual, principal.digest)) identified = principal;
     }
-    return identified;
+    return identified?.principal ?? null;
   }
-  return { identify, roster };
+  // A sealed connection names a role, and must prove it holds that role's key.
+  return {
+    identify,
+    keyFor: label => labels.get(label)?.key,
+    principalFor: label => labels.get(label)?.principal,
+    roster,
+  };
 }
 
 class RequestError extends Error {
@@ -210,14 +223,25 @@ function buildMcp(repo, { legacyRole: role, actor }, roster, inbox) {
   return mcp;
 }
 
-export async function openServer({ dotToken, builderToken, dbPath, repo, port = 8765, teamMembers, now }) {
+function sealedTransport(connection) {
+  const transport = {
+    async start() {},
+    async send(message) { connection.send(message); },
+    async close() { connection.close(); },
+  };
+  connection.onmessage = message => transport.onmessage?.(message);
+  connection.onclose = () => transport.onclose?.();
+  return transport;
+}
+
+export async function openServer({ dotToken, builderToken, dbPath, repo, port = 8765, teamMembers, now, remote }) {
   if (!validToken(dotToken) || !validToken(builderToken) || dotToken === builderToken) {
     throw new TypeError('Set two separate randomly generated 32-byte base64url bearer tokens.');
   }
   if (!validRepo(repo)) throw new TypeError('Set a single GitHub OWNER/REPO.');
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new TypeError('Invalid port.');
   repo = repo.toLowerCase();
-  const { identify, roster } = authorization(dotToken, builderToken, teamMembers);
+  const { identify, keyFor, principalFor, roster } = authorization(dotToken, builderToken, teamMembers);
   const inbox = new Inbox(typeof dbPath === 'function' ? dbPath() : dbPath, { repo, now, teamEnabled: roster.size > 0 });
   let address;
   const server = createServer({
@@ -257,16 +281,36 @@ export async function openServer({ dotToken, builderToken, dbPath, repo, port = 
     inbox.close();
     throw error;
   }
+  let sealed;
+  try {
+    if (remote) {
+      sealed = await openSealedListener({
+        host: remote.host, port: remote.port ?? 0, allow: remote.allow,
+        handshakeTimeoutMs: remote.handshakeTimeoutMs, frameTimeoutMs: remote.frameTimeoutMs,
+        maxConnections: remote.maxConnections,
+        lookupKey: keyFor,
+        onConnection: async (connection, label) => {
+          const mcp = buildMcp(repo, principalFor(label), roster, inbox);
+          await mcp.connect(sealedTransport(connection));
+        },
+      });
+    }
+  } catch (error) {
+    await new Promise(resolve => { server.close(() => resolve()); server.closeIdleConnections(); });
+    inbox.close();
+    throw error;
+  }
   let stopping;
   return {
     url: 'http://' + address + '/mcp',
-    close: () => stopping ??= new Promise((resolve, reject) => {
-      server.close(error => {
-        inbox.close();
-        if (error) reject(error);
-        else resolve();
+    ...(sealed ? { remoteUrl: sealed.url, remotePort: sealed.port } : {}),
+    close: () => stopping ??= (async () => {
+      if (sealed) await sealed.close().catch(() => {});
+      await new Promise((resolve, reject) => {
+        server.close(error => (error ? reject(error) : resolve()));
+        server.closeIdleConnections();
       });
-      server.closeIdleConnections();
-    }),
+      inbox.close();
+    })(),
   };
 }

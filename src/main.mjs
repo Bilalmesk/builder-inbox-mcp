@@ -1,6 +1,8 @@
 import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
+import { isIP } from 'node:net';
 import { homedir } from 'node:os';
 import { isAbsolute, join, parse, resolve, sep } from 'node:path';
+import { normalizeAddress } from './sealed.mjs';
 import { openServer } from './server.mjs';
 import { readTeamRoster } from './team-contract.mjs';
 
@@ -52,6 +54,29 @@ function localDatabase(dir) {
   return dbPath;
 }
 
+function readRemote(env) {
+  const flag = env.BUILDER_INBOX_REMOTE;
+  if (flag === undefined || flag === '' || flag === '0' || flag === 'false') return undefined;
+  if (flag !== '1' && flag !== 'true') throw new TypeError('Invalid remote mode flag.');
+  const host = env.BUILDER_INBOX_REMOTE_HOST;
+  if (typeof host !== 'string' || host.trim() !== host || isIP(host) === 0) {
+    throw new TypeError('Set an IP address for the remote listener.');
+  }
+  const rawPort = env.BUILDER_INBOX_REMOTE_PORT ?? '8766';
+  const port = Number(rawPort);
+  if (!/^\d{1,5}$/.test(rawPort) || rawPort.trim() !== rawPort || port < 1 || port > 65535) {
+    throw new TypeError('Invalid remote port.');
+  }
+  const rawAllow = env.BUILDER_INBOX_REMOTE_ALLOW;
+  let allow;
+  if (rawAllow !== undefined && rawAllow !== '') {
+    const entries = rawAllow.split(',').map(entry => entry.trim());
+    if (entries.some(entry => isIP(entry) === 0)) throw new TypeError('Invalid remote allow list.');
+    allow = [...new Set(entries.map(normalizeAddress))];
+  }
+  return { host, port, allow };
+}
+
 try {
   const rawPort = process.env.BUILDER_INBOX_PORT ?? '8765';
   if (!/^\d{1,5}$/.test(rawPort) || rawPort.trim() !== rawPort || Number(rawPort) > 65535) {
@@ -65,6 +90,7 @@ try {
     port: Number(rawPort),
     teamMembers: readTeamRoster(process.env.BUILDER_INBOX_TEAM_ROSTER, process.env),
     dbPath: () => localDatabase(dir),
+    remote: readRemote(process.env),
   });
   const stop = () => server.close().catch(() => {
     console.error('Builder Inbox stopped with an error.');
@@ -73,6 +99,7 @@ try {
   process.once('SIGTERM', stop);
   process.once('SIGINT', stop);
   console.log('Builder Inbox listening at ' + server.url);
+  if (server.remoteUrl) console.log('Builder Inbox sealed listener at ' + server.remoteUrl);
 } catch {
   console.error('Invalid Builder Inbox configuration or local startup failed.');
   process.exitCode = 1;

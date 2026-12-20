@@ -4,6 +4,8 @@ A local MCP inbox for PR handoffs. A builder records the exact commit it tested.
 
 An optional team roster adds addressed project messages and a task queue. The two features and the PR tools share local storage but never share credentials. It does not open, edit, review, or merge GitHub PRs, inspect CI, execute instructions, or run work in the background. It has no GitHub credentials. A CI link is saved as text and is never opened or treated as proof.
 
+By default the server is loopback only. When the two clients run on different hosts, an opt-in [remote mode](docs/remote-mode.md) serves the same inbox over an encrypted channel that answers only a client holding that role's key. It is off unless you turn it on.
+
 ## Run it locally
 
 Use Node.js 24.15+ (24.x) and a POSIX account that owns a private local directory. The CLI was tested on Linux and rejects Windows accounts rather than assuming their ACLs are private.
@@ -65,7 +67,8 @@ A repeat claim from the same role on the same head returns the active lease with
 
 ## Privacy and limits
 
-- The server listens only on IPv4 loopback. It validates Host and Origin and rejects forwarded and session headers. Do not expose it through a public URL, reverse proxy, tunnel, or port forward.
+- The server listens only on IPv4 loopback by default. It validates Host and Origin and rejects forwarded and session headers. Do not expose the loopback listener through a public URL, reverse proxy, tunnel, or port forward.
+- Remote mode is the one supported way to reach the inbox from another host. It stays off unless `BUILDER_INBOX_REMOTE=1`, it listens on its own port, it answers nothing to a client that cannot prove a role key, and its traffic is encrypted with that key. Reach it directly: an HTTP reverse proxy, a TLS-terminating proxy, or a tunnel will not work with it. See [remote mode](docs/remote-mode.md) for the protocol, the threat model, and the known limits.
 - SQLite retains reports, review records, and claims locally. The CLI checks private ownership and permissions for the data directory and files; it does not encrypt the database. Only run it on a host you trust. Keep the data directory out of source control and shared storage.
 - Each token identifies exactly one role. Use one independently acting client per role; clients sharing a token are treated as the same actor. Both roles can read this repo's inbox. The server does not log tokens or request bodies. This is not a defense against someone with access to the same OS account.
 - This local server does not include OAuth, TLS, or a hosted deployment. For the separate Worker-based relay, see the [dummy-only hosted setup](docs/hosted-dummy-trial.md).
@@ -104,5 +107,46 @@ Use UTC timestamps ending in `Z`, for example `2027-01-20T09:00:00Z`. A task is 
 Lists return `items`, `afterId`, and `hasMore`, with at most 25 items per request. Start from zero and keep a cursor per actor and list. Task changes move the current snapshot forward; the list is not an event history. To find work that became eligible because time passed, do a new `eligibleOnly: true` pass starting at zero. All polling is initiated by the client.
 
 The inbox does not contact or wake another agent, act on stored text, execute code, send notifications, or start a scheduler. Treat every message and task as data, not permission to run a command or delegate. There are no broadcasts, reassignments, or hosted agents in this version. See the [team design](docs/team-design.md) for the exact scope and privacy boundary.
+
+## Remote mode (optional)
+
+When the reviewer runs on another machine, start the server with a bind address
+and a port for the sealed listener, then start the bridge on the reviewer's
+host as a stdio MCP server:
+
+```sh
+export BUILDER_INBOX_REMOTE=1
+export BUILDER_INBOX_REMOTE_HOST=203.0.113.10
+export BUILDER_INBOX_REMOTE_PORT=8766
+npm start
+```
+
+```sh
+BUILDER_INBOX_REMOTE_HOST=203.0.113.10 \
+BUILDER_INBOX_REMOTE_PORT=8766 \
+BUILDER_INBOX_REMOTE_ROLE=dot \
+BUILDER_INBOX_REMOTE_KEY_FILE=/path/to/dot.key \
+node bin/remote-bridge.mjs
+```
+
+The role key is the same token the loopback client would send as a bearer
+token. It is never sent over the network. `node bin/remote-bridge.mjs --check`
+connects once and prints the tools that role can see.
+
+In plain words, what remote mode does not do:
+
+- Whoever holds a role key is that role, from any address that can reach the
+  port, until you replace the key. There is no rotation, no expiry, and no
+  per-message signature.
+- There is no TLS and no certificate. One key per role is the whole setup and
+  the whole boundary.
+- Traffic volume, timing, and the fact that the port exists are still visible.
+  Use a firewall or the address allow list for those.
+- The bridge exits when its connection closes, so the client has to restart it.
+- Reach it directly. An HTTP reverse proxy, a TLS-terminating proxy, or a
+  tunnel will break it.
+
+The [remote mode](docs/remote-mode.md) document has the protocol, the threat
+model, the test that closes each row, and the rest of the limits.
 
 See the [design](docs/design.md) for the trust boundaries and [MIT license](LICENSE) for reuse terms.
