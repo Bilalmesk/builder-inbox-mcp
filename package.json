@@ -11,7 +11,7 @@
   "scripts": {
     "start": "node src/main.mjs",
     "test": "node --test test/*.test.mjs",
-    "check": "node --check src/contract.mjs && node --check src/errors.mjs && node --check src/main.mjs && node --check src/sealed.mjs && node --check src/server.mjs && node --check src/store.mjs && node --check src/team-contract.mjs && node --check src/team-store.mjs && node --check bin/remote-bridge.mjs && node --check src/mailbox-contract.mjs && node --check src/mailbox-relay.mjs && node --check src/mailbox-seal.mjs && node --check src/mailbox.mjs && node --check bin/mailbox-bridge.mjs"
+    "check": "node --check src/contract.mjs && node --check src/errors.mjs && node --check src/main.mjs && node --check src/sealed.mjs && node --check src/server.mjs && node --check src/store.mjs && node --check src/team-contract.mjs && node --check src/team-store.mjs && node --check bin/remote-bridge.mjs && node --check src/mailbox-contract.mjs && node --check src/mailbox-relay.mjs && node --check src/mailbox-seal.mjs && node --check src/mailbox.mjs && node --check bin/mailbox-bridge.mjs && node --check src/mailbox-config.mjs && node --check bin/mailbox-cli.mjs"
   },
   "files": [
     "src",

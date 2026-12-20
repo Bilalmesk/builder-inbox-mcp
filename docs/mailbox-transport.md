@@ -129,6 +129,30 @@ Point the MCP client at `node bin/mailbox-bridge.mjs` as a stdio server. The
 tools are `send_mailbox_message` and `list_mailbox_messages`; the second takes
 `since` and `limit` and returns `nextSince`, which the caller passes back.
 
+## Smoke test with a public key
+
+A key can be published on purpose, to check that two machines can reach each
+other before either side is configured for real. Publish one only if you accept
+that every message on those topics is public: the key is the only secret, and
+anyone who has it can read, send and replay on both topics.
+
+- The key is still a 43-character canonical base64url string, because that is
+  all the bridge accepts. Make it unmistakable by construction, for example a
+  string that begins `test-only-`, and say in the same place that it is public.
+- Both sides run `node bin/mailbox-cli.mjs check` first. The topics it prints
+  must match on both machines; if they do not, the keys differ.
+- One side sends with `node bin/mailbox-cli.mjs send "<text>"`, the other reads
+  with `node bin/mailbox-cli.mjs read`. `read` prints every message the relay
+  still holds on the inbound topic and keeps no record of what it has shown.
+- The reply goes the other way, with the roles swapped: each side reads from the
+  other side's outbound topic.
+- A message costs one relay message against the daily allowance, and the relay
+  holds it for twelve hours. A smoke test that shows nothing usually means the
+  two keys differ, not that the relay is down: `check` on both sides answers
+  that before anything is sent.
+- Retire the key once the test passes. Nothing marks it as retired on the relay,
+  so the topics stay readable to anyone who kept it.
+
 ## Known limits
 
 - No forward secrecy. A message is sealed with a key derived from the mailbox
