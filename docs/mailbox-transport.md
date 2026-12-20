@@ -144,3 +144,9 @@ tools are `send_mailbox_message` and `list_mailbox_messages`; the second takes
   was read.
 - A message whose chunks do not all arrive within fifteen minutes is abandoned
   and reported as dropped; the sender has to send it again.
+- Every part is kept under the relay's inline limit by budget: 2,500 bytes of
+  payload per part against a 4,096-byte message. If a relay lowered that limit,
+  it would store the part as an attachment instead of the message, the sender
+  would report `body_too_large` for that part, and the receiver would see a
+  skipped message and a message that never completes. The receiving side has no
+  other signal.

@@ -156,6 +156,7 @@ In plain words, what remote mode does not do:
 
 The [remote mode](docs/remote-mode.md) document has the protocol, the threat
 model, the test that closes each row, and the rest of the limits.
+
 ## Mailbox transport (optional)
 
 When neither side can accept an incoming connection, the agents can leave each
@@ -192,6 +193,10 @@ In plain words, what this changes:
 - The public relay allows 60 requests per five minutes and 250 messages per day
   per address, measured. A 96 KB message is 39 relay messages, so large messages
   are limited by that allowance.
+- Every part is kept under the relay's 4,096-byte inline limit by budget. If a
+  relay lowered that limit, it would store a part as an attachment instead: the
+  sender reports `body_too_large` for that part, and the receiving side sees only
+  a skipped message, never the body.
 
 Read [mailbox transport](docs/mailbox-transport.md) for the sealing, chunking,
 replay and retention rules.

@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { MAX_PAYLOAD_BYTES, directionFor } from '../src/mailbox-contract.mjs';
+import { MAX_PAYLOAD_BYTES, REPLAY_WINDOW_MS, RETENTION_MS, directionFor } from '../src/mailbox-contract.mjs';
 import { Mailbox, loadSeen } from '../src/mailbox.mjs';
 import { Relay } from '../src/mailbox-relay.mjs';
 import { MailboxError, mailboxKeyBytes, openPart, sealMessage, topicFor } from '../src/mailbox-seal.mjs';
@@ -80,10 +80,11 @@ test('a message sealed for one direction is refused by the other', async t => {
 test('a message sealed with another key is refused', async t => {
   const f = await harness(t);
   const sealed = sealMessage({
-    key: key(), direction: 'dot-to-builder', payload: Buffer.from('not yours', 'utf8'),
+    key: key(), direction: 'builder-to-dot', payload: Buffer.from('not yours', 'utf8'),
     sequence: 1, session: 'sessionbbbb', now: f.clock.value,
   });
-  assert.throws(() => openPart(f.shared, 'dot-to-builder', sealed.envelopes[0]),
+  // Right direction, wrong key: the tag is what refuses it.
+  assert.throws(() => openPart(f.shared, 'builder-to-dot', sealed.envelopes[0]),
     error => error.code === 'unauthenticated');
   f.relayServer.inject(f.dot.topics.inbound, { message: JSON.stringify(sealed.envelopes[0]) });
   const page = await f.dot.list({ since: 'all' });
@@ -121,13 +122,97 @@ test('a message older than the replay window is refused', async t => {
   const f = await harness(t);
   const stale = f.clock.value - 14 * 60 * 60 * 1000;
   const sealed = sealMessage({
-    key: f.shared, direction: 'dot-to-builder', payload: Buffer.from('stale', 'utf8'),
+    key: f.shared, direction: 'builder-to-dot', payload: Buffer.from('stale', 'utf8'),
     sequence: 1, session: 'sessioncccc', now: stale,
   });
   f.relayServer.inject(f.dot.topics.inbound, { message: JSON.stringify(sealed.envelopes[0]) });
   const page = await f.dot.list({ since: 'all' });
   assert.deepEqual(page.items, []);
   assert.equal(page.skipped, 1);
+});
+
+test('the replay window outlives the relay cache', async t => {
+  // The two numbers are a relationship, not two constants: the window has to
+  // reach past the longest a message can sit in the relay, or a message that
+  // arrives late is judged against a horizon that has already passed it.
+  assert.ok(
+    REPLAY_WINDOW_MS > RETENTION_MS,
+    'the replay window (' + REPLAY_WINDOW_MS + ' ms) must be longer than the relay retention (' + RETENTION_MS + ' ms)',
+  );
+  const f = await harness(t);
+  // Older than the relay would still hold, younger than the window: accepted.
+  const aged = f.clock.value - RETENTION_MS - 30 * 60 * 1000;
+  const sealed = sealMessage({
+    key: f.shared, direction: 'builder-to-dot', payload: Buffer.from('arrived late', 'utf8'),
+    sequence: 1, session: 'sessionedge', now: aged,
+  });
+  f.relayServer.inject(f.dot.topics.inbound, { message: JSON.stringify(sealed.envelopes[0]) });
+  const page = await f.dot.list({ since: 'all' });
+  assert.equal(page.items.length, 1, 'a message inside the window is delivered');
+  assert.equal(page.items[0].body, 'arrived late');
+  assert.equal(page.skipped, 0);
+});
+
+test('a failed publish burns its sequence number instead of lending it to the next message', async t => {
+  const relayServer = await fakeRelay();
+  t.after(() => relayServer.close());
+  const shared = key();
+  const realFetch = globalThis.fetch;
+  const firstEnvelope = { id: null, sequence: null };
+  let posts = 0;
+  const relay = new Relay({
+    baseUrl: relayServer.baseUrl,
+    fetch: async (url, init) => {
+      if (init?.method === 'POST') {
+        posts += 1;
+        if (posts === 1) {
+          const envelope = JSON.parse(init.body);
+          firstEnvelope.id = envelope.m;
+          firstEnvelope.sequence = envelope.s;
+        }
+        if (posts === 2) {
+          // The daily allowance, which is not retried: the message stops here.
+          return new Response(JSON.stringify({ code: 42901, error: 'limit reached' }), {
+            status: 429,
+            headers: { 'content-type': 'application/json', ratelimit: '"messages";r=0;t=86400' },
+          });
+        }
+      }
+      return realFetch(url, init);
+    },
+  });
+  const sender = new Mailbox({ role: 'builder', key: shared, relay });
+  await assert.rejects(
+    () => sender.send('x'.repeat(6000)),
+    error => error.code === 'rate_limited',
+    'the third part never publishes',
+  );
+  assert.equal(posts, 2, 'the message stopped at its second part');
+  const next = await sender.send('after the failure');
+  assert.equal(firstEnvelope.sequence, 1);
+  assert.equal(next.sequence, 2, 'the next message takes a new number, not the failed one');
+  assert.notEqual(next.messageId, firstEnvelope.id, 'the two messages have different ids');
+});
+
+test('a relay that turns a part into an attachment leaves the message incomplete', async t => {
+  // The sender keeps every envelope inside the inline limit by budget, so this
+  // only happens if a relay lowers that limit. The signal is a skipped message
+  // and a message that never completes, not an error.
+  const relayServer = await fakeRelay({ messageLimit: 200 });
+  t.after(() => relayServer.close());
+  const relay = new Relay({ baseUrl: relayServer.baseUrl });
+  const shared = key();
+  const sender = new Mailbox({ role: 'builder', key: shared, relay });
+  const reader = new Mailbox({ role: 'dot', key: shared, relay });
+  await assert.rejects(
+    () => sender.send('a body that the relay decides is too large for its inline limit'),
+    error => error.code === 'body_too_large',
+    'the sender notices the conversion instead of counting it as published',
+  );
+  const page = await reader.list({ since: 'all' });
+  assert.deepEqual(page.items, []);
+  assert.equal(page.skipped, 1, 'the relay notice is the only trace on the receiving side');
+  assert.equal(page.incomplete, 0, 'it never reaches the assembler, so nothing is left pending');
 });
 
 test('a missing message is reported as a gap rather than hidden', async t => {

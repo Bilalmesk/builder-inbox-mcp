@@ -94,12 +94,15 @@ export class Mailbox {
       payload, sequence, session: this.#session, now: this.#now(),
     });
     const topic = this.topics.outbound;
+    // The number is spent before the first part goes out. A message that fails
+    // partway keeps it, so the next message can never be sealed with the same
+    // one and two messages can always be told apart by their sequence.
+    this.#sequence = sequence;
     const relayIds = [];
     for (const envelope of sealed.envelopes) {
       const published = await this.#publish(topic, JSON.stringify(envelope));
       relayIds.push(published.id);
     }
-    this.#sequence = sequence;
     return {
       messageId: sealed.id, parts: sealed.parts, sequence, session: this.#session,
       relayIds, sentAt: new Date(this.#now()).toISOString(),
