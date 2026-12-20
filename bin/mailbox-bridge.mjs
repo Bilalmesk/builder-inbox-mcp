@@ -1,13 +1,11 @@
 #!/usr/bin/env node
-import { readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { ROLES, mailboxSchema } from '../src/mailbox-contract.mjs';
+import { mailboxSchema } from '../src/mailbox-contract.mjs';
+import { describe, settings } from '../src/mailbox-config.mjs';
 import { Mailbox } from '../src/mailbox.mjs';
-import { MailboxError, mailboxKeyBytes, validMailboxKey } from '../src/mailbox-seal.mjs';
-import { Relay, RelayError } from '../src/mailbox-relay.mjs';
+import { mailboxKeyBytes } from '../src/mailbox-seal.mjs';
+import { Relay } from '../src/mailbox-relay.mjs';
 
 const USAGE = [
   'Usage: node bin/mailbox-bridge.mjs [--check]',
@@ -31,52 +29,13 @@ function fail(message) {
   process.exit(1);
 }
 
-function settings(env) {
-  const role = env.BUILDER_INBOX_MAILBOX_ROLE;
-  if (!ROLES.includes(role)) fail('Set BUILDER_INBOX_MAILBOX_ROLE to dot or builder.');
-  let key = env.BUILDER_INBOX_MAILBOX_KEY;
-  const file = env.BUILDER_INBOX_MAILBOX_KEY_FILE;
-  if (file !== undefined && file !== '') {
-    try {
-      key = readFileSync(file, 'utf8').trim();
-    } catch {
-      fail('Could not read BUILDER_INBOX_MAILBOX_KEY_FILE.');
-    }
-  }
-  if (!validMailboxKey(key)) fail('Set BUILDER_INBOX_MAILBOX_KEY to a 43-character base64url key.');
-  return {
-    role,
-    key,
-    url: env.BUILDER_INBOX_MAILBOX_URL ?? 'https://ntfy.sh',
-    statePath: env.BUILDER_INBOX_MAILBOX_STATE ?? join(homedir(), '.builder-inbox', 'mailbox-seen.json'),
-  };
-}
-
-function describe(error) {
-  if (error instanceof RelayError) {
-    if (error.code === 'unreachable') return 'The relay could not be reached.';
-    if (error.code === 'rate_limited') {
-      return error.limit === 'messages'
-        ? 'The relay daily message allowance is used up. Try again after it resets.'
-        : 'The relay asked us to slow down. Try again shortly.';
-    }
-    if (error.code === 'body_too_large') return 'The relay refused the message size.';
-    return 'The relay refused the request.';
-  }
-  if (error instanceof MailboxError) {
-    if (error.code === 'too_large') return 'The message is too large for the mailbox.';
-    return 'The message could not be sealed.';
-  }
-  return 'The mailbox is unavailable.';
-}
-
 const argv = process.argv.slice(2);
 if (argv.includes('--help') || argv.includes('-h')) {
   process.stdout.write(USAGE + '\n');
   process.exit(0);
 }
 
-const config = settings(process.env);
+const config = settings(process.env, fail);
 const relay = new Relay({ baseUrl: config.url });
 const mailbox = new Mailbox({
   role: config.role, key: mailboxKeyBytes(config.key), relay, statePath: config.statePath,

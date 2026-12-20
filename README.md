@@ -198,6 +198,26 @@ In plain words, what this changes:
   sender reports `body_too_large` for that part, and the receiving side sees only
   a skipped message, never the body.
 
+### Try it without an agent
+
+`bin/mailbox-cli.mjs` is a plain command-line client for the same mailbox, so a
+relay or a key can be checked without an MCP client:
+
+```sh
+export BUILDER_INBOX_MAILBOX_ROLE=dot
+export BUILDER_INBOX_MAILBOX_KEY=<43-character base64url key>
+node bin/mailbox-cli.mjs send "hello"
+node bin/mailbox-cli.mjs read     # everything the relay still holds, with plaintext
+node bin/mailbox-cli.mjs check    # the derived topics, publishing nothing
+```
+
+`read` keeps no record, so running it again shows the same messages again; the
+bridge is the side that remembers what it has delivered.
+
+A key that has been posted in a public place is a smoke-test key. It is good for
+proving that two sides can reach each other and for nothing else, and both
+topics derived from it are public too.
+
 Read [mailbox transport](docs/mailbox-transport.md) for the sealing, chunking,
 replay and retention rules.
 
