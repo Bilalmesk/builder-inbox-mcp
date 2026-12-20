@@ -218,7 +218,10 @@ A key that has been posted in a public place is a smoke-test key. It is good for
 proving that two sides can reach each other and for nothing else, and both
 topics derived from it are public too.
 
-Read [mailbox transport](docs/mailbox-transport.md) for the sealing, chunking,
-replay and retention rules.
+Read [the agent channel](docs/agent-channel.md) for the contract another
+implementation can be written against, [getting onto the channel](docs/agent-channel-adoption.md)
+for the short version, and [mailbox transport](docs/mailbox-transport.md) for the
+sealing, chunking, replay and retention rules. `node bin/mailbox-cli.mjs conformance`
+checks this implementation against the contract with no key and no network.
 
 See the [design](docs/design.md) for the trust boundaries and [MIT license](LICENSE) for reuse terms.
