@@ -702,3 +702,93 @@ test('a budget for unauthenticated sockets keeps the listener serving', async t 
   assert.equal((await dot.call('tools/list', {})).error, undefined, 'a freed slot serves a real client');
   idle[1].destroy();
 });
+
+test('a client that closes and immediately reconnects is served', async t => {
+  const f = await harness(t, { remote: { maxPerAddress: 2, maxConnections: 8 } });
+  for (let round = 0; round < 5; round += 1) {
+    const first = await f.open('dot', f.dotToken);
+    const second = await f.open('dot', f.dotToken);
+    first.close();
+    second.close();
+    // No delay at all: a slot must be free as soon as the peer has gone.
+    const connection = await f.open('dot', f.dotToken);
+    const next = await start(connection);
+    assert.equal((await next.call('tools/list', {})).error, undefined, 'round ' + round);
+    connection.close();
+  }
+});
+
+test('a capacity drop is logged with the address and nothing about the peer', async t => {
+  const dotToken = token();
+  const drops = [];
+  const listener = await openSealedListener({
+    host: '127.0.0.1', port: 0, maxPerAddress: 1,
+    lookupKey: role => (role === 'dot' ? Buffer.from(dotToken, 'base64url') : undefined),
+    onConnection: async () => {},
+    onCapacityDrop: (reason, address) => drops.push([reason, address]),
+  });
+  t.after(() => listener.close());
+  const first = await connectSealed({ host: '127.0.0.1', port: listener.port, role: 'dot', key: dotToken });
+  await assert.rejects(connectSealed({ host: '127.0.0.1', port: listener.port, role: 'dot', key: dotToken }));
+  assert.equal(drops.length, 1);
+  assert.deepEqual(drops[0], ['limit for this address', '127.0.0.1']);
+  const text = JSON.stringify(drops);
+  assert.equal(text.includes(dotToken), false, 'no key material in the drop report');
+  assert.equal(text.includes('dot'), false, 'the role never reaches the drop report');
+  first.close();
+});
+
+test('the CLI logs a capacity drop with the address and no key material', { skip: process.platform === 'win32' }, async t => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'builder-remote-capacity-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dotToken = token();
+  const builderToken = token();
+  const port = await new Promise((resolve, reject) => {
+    const probeServer = netServer();
+    probeServer.once('error', reject);
+    probeServer.listen(0, '127.0.0.1', () => {
+      const bound = probeServer.address().port;
+      probeServer.close(() => resolve(bound));
+    });
+  });
+  const child = spawn(process.execPath, [main], {
+    env: {
+      SystemRoot: process.env.SystemRoot,
+      BUILDER_INBOX_DOT_TOKEN: dotToken, BUILDER_INBOX_BUILDER_TOKEN: builderToken,
+      BUILDER_INBOX_REPO: repo, BUILDER_INBOX_PORT: '0',
+      BUILDER_INBOX_DATA_DIR: join(root, 'data'),
+      BUILDER_INBOX_REMOTE: '1', BUILDER_INBOX_REMOTE_HOST: '127.0.0.1',
+      BUILDER_INBOX_REMOTE_PORT: String(port),
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let out = '';
+  let errs = '';
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', chunk => { out += chunk; });
+  child.stderr.on('data', chunk => { errs += chunk; });
+  const exited = new Promise(resolve => child.once('exit', resolve));
+  t.after(async () => {
+    if (child.exitCode === null) child.kill('SIGTERM');
+    await exited;
+  });
+  const deadline = Date.now() + 5000;
+  while (!out.includes('bib://127.0.0.1:' + port) && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  const idle = [];
+  for (let index = 0; index < 6; index += 1) {
+    const socket = netConnect({ host: '127.0.0.1', port });
+    socket.on('error', () => {});
+    idle.push(socket);
+  }
+  const until = Date.now() + 3000;
+  while (!/dropped a connection for capacity/.test(errs) && Date.now() < until) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  for (const socket of idle) socket.destroy();
+  assert.match(errs, /dropped a connection for capacity \(unauthenticated limit for this address\) from 127\.0\.0\.1\./);
+  assert.equal(errs.includes(dotToken), false);
+  assert.equal(errs.includes(builderToken), false);
+});

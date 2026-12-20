@@ -345,10 +345,10 @@ export async function connectSealed({
  * Anything that fails authentication is dropped without a single byte in reply.
  */
 export async function openSealedListener({
-  host, port = 0, allow, lookupKey, onConnection,
+  host, port = 0, allow, lookupKey, onConnection, onCapacityDrop,
   handshakeTimeoutMs = 5000, frameTimeoutMs = DEFAULT_FRAME_TIMEOUT_MS,
   idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
-  maxConnections = 64, maxPending = 16, maxPerAddress = 8,
+  maxConnections = 64, maxPending = 16, maxPerAddress = 8, maxPendingPerAddress = 4,
 }) {
   if (typeof host !== 'string' || typeof lookupKey !== 'function' || typeof onConnection !== 'function') {
     throw new TypeError('Invalid sealed listener settings.');
@@ -356,10 +356,56 @@ export async function openSealedListener({
   const allowed = allow ? new Set(allow.map(normalizeAddress)) : null;
   let live = 0;
   let pending = 0;
-  const addresses = new Map();
+  // Sockets are tracked by object, not by a counter, so a slot is free as soon
+  // as the peer is gone even if its close event has not been delivered yet.
+  const tracked = new Map();
   const sockets = new Set();
+  const reported = new Map();
 
-  async function accept(socket) {
+  function track(address, socket) {
+    let set = tracked.get(address);
+    if (!set) {
+      set = new Set();
+      tracked.set(address, set);
+    }
+    set.add(socket);
+  }
+
+  function untrack(address, socket) {
+    const set = tracked.get(address);
+    if (!set) return;
+    set.delete(socket);
+    if (set.size === 0) tracked.delete(address);
+  }
+
+  function count(address, state) {
+    const set = tracked.get(address);
+    if (!set) return 0;
+    let value = 0;
+    for (const socket of [...set]) {
+      if (socket.destroyed || socket.readableEnded) {
+        set.delete(socket);
+        continue;
+      }
+      if (socket.sealedState === state) value += 1;
+    }
+    if (set.size === 0) tracked.delete(address);
+    return value;
+  }
+
+  // A capacity drop is silent on the wire, so the operator gets one static line
+  // naming the reason and the peer address, throttled per reason and address.
+  function drop(reason, address) {
+    const key = reason + '|' + address;
+    const now = Date.now();
+    const last = reported.get(key);
+    if (last !== undefined && now - last < 60000) return;
+    if (reported.size > 1024) reported.clear();
+    reported.set(key, now);
+    onCapacityDrop?.(reason, address);
+  }
+
+  async function accept(socket, address) {
     const reader = new Reader(socket, bufferLimit(MAX_REQUEST_BYTES));
     let authenticated = false;
     try {
@@ -378,6 +424,13 @@ export async function openSealedListener({
       const base = helloKey(known ? secret : randomBytes(KEY_BYTES));
       const proof = timingSafeEqual(helloMac(base, CLIENT_LABEL, role, clientPublic), clientMac);
       if (!known || !proof) throw new SealedError('auth');
+      // Checked after the peer's first flight, so a connection that closed a
+      // moment ago has been reaped and a restart is not refused. It happens
+      // before the server hello, so a capacity drop looks like silence.
+      if (count(address, 'authenticated') >= maxPerAddress) {
+        drop('limit for this address', address);
+        throw new SealedError('capacity');
+      }
       const server = ephemeral();
       // Derive before replying, so a peer that sent an unusable key point gets silence.
       const shared = sharedSecret(server.privateKey, clientPublic);
@@ -386,6 +439,7 @@ export async function openSealedListener({
         MAGIC, Buffer.from([VERSION]), server.publicKey,
         helloMac(base, SERVER_LABEL, role, clientPublic, server.publicKey),
       ]));
+      socket.sealedState = 'authenticated';
       authenticated = true;
       pending -= 1;
       const connection = new Connection(socket, reader, {
@@ -411,22 +465,32 @@ export async function openSealedListener({
       socket.destroy();
       return;
     }
-    if (live >= maxConnections || pending >= maxPending || (addresses.get(address) ?? 0) >= maxPerAddress) {
+    if (live >= maxConnections) {
+      drop('connection limit', address);
+      socket.destroy();
+      return;
+    }
+    if (pending >= maxPending) {
+      drop('unauthenticated limit', address);
+      socket.destroy();
+      return;
+    }
+    if (count(address, 'pending') >= maxPendingPerAddress) {
+      drop('unauthenticated limit for this address', address);
       socket.destroy();
       return;
     }
     live += 1;
     pending += 1;
-    addresses.set(address, (addresses.get(address) ?? 0) + 1);
+    socket.sealedState = 'pending';
+    track(address, socket);
     sockets.add(socket);
     socket.once('close', () => {
       live -= 1;
-      const count = (addresses.get(address) ?? 1) - 1;
-      if (count > 0) addresses.set(address, count);
-      else addresses.delete(address);
+      untrack(address, socket);
       sockets.delete(socket);
     });
-    accept(socket).catch(() => socket.destroy());
+    accept(socket, address).catch(() => socket.destroy());
   });
   server.maxConnections = maxConnections + maxPending + 8;
   try {

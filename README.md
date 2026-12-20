@@ -147,6 +147,9 @@ In plain words, what remote mode does not do:
 - An idle session is closed after 120 seconds. The bridge keeps a quiet one
   alive with a keepalive every 20 seconds, and
   `BUILDER_INBOX_REMOTE_IDLE_SECONDS` changes the idle limit.
+- A connection dropped for capacity is silent to the client and logged once on
+  the server with the reason and the peer address, so a flood and a
+  misconfigured client can be told apart.
 - The bridge exits when its connection closes, so the client has to restart it.
 - Reach it directly. An HTTP reverse proxy, a TLS-terminating proxy, or a
   tunnel will break it.

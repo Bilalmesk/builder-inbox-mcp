@@ -80,7 +80,7 @@ Liveness and timeouts:
 | Limit | Default | Effect |
 | --- | --- | --- |
 | handshake | 5 s | a socket that has not proved a key is dropped |
-| frame body | 60 s | a frame that starts arriving must finish; a 1 MiB reply needs about 17 KB/s |
+| frame body | 60 s | a frame that starts arriving must finish. The 1 MiB reply limit works out to 17 KB/s, about 140 kbit/s; a 100 KB reply needs 1.7 KB/s |
 | idle | 120 s | an authenticated connection with no frame in that window is closed |
 | keepalive | 20 s | the bridge sends a control frame and the server answers it, so a quiet session stays open |
 
@@ -103,7 +103,7 @@ or `test/remote-bridge.test.mjs` that shows it closed.
 | 7 | Tampering with a frame on the path | Nothing. The frame is dropped and the connection ends | GCM tag over the ciphertext with the length, direction, and counter as AAD | `a tampered frame is dropped and changes nothing` |
 | 8 | Oversized or malformed input | A closed socket or a local error, not a crash, a memory spike, or a dropped session | One cap per direction shared by sender and receiver, a read buffer sized from the same constant, a 5-second handshake timeout, a 60-second frame-body timeout, a 120-second idle timeout, a bound on unread reply bytes, and a JSON object check before anything reaches the tool layer | `a reply larger than 60 KiB arrives intact over the sealed channel`, `a client cannot write a frame larger than the request cap`, `a reply above the reply cap is refused locally instead of killing the peer`, `oversized and malformed frames are dropped without a reply and without stopping the listener`, `a frame that stops mid-body closes the connection`, `a handshake with an unusable key point is dropped without a reply`, `a frame whose plaintext is not a JSON object is rejected` |
 | 9 | A role that is not Dot claims to be Dot | Nothing. The label is only a lookup hint | The server looks up the key for the named role and the MAC must verify under that key, over that role name. An unknown role, another role's key, or a proof made for a different role gets silence | `the sealed listener answers nothing to a peer that cannot prove a role key`, `a proof made for one role cannot be presented as another`, `sealed team actors see only their own capabilities` |
-| 10 | Connection flooding | Slower service, and a full accept queue if it is a real flood | 64 authenticated connections, a separate budget of 16 unauthenticated sockets, at most 8 connections per peer address, a 5-second handshake timeout, a 120-second idle timeout, silent drops, and the optional address allow list | `a per-address cap drops the excess and recovers when one closes`, `a budget for unauthenticated sockets keeps the listener serving`, `the optional allow list drops every other address` |
+| 10 | Connection flooding | Slower service, and a full accept queue if it is a real flood | 64 authenticated connections, a separate budget of 16 unauthenticated sockets, at most 8 authenticated connections and 4 unauthenticated sockets per peer address, a 5-second handshake timeout, a 120-second idle timeout, silent drops, and the optional address allow list. A drop prints one static server-side line with the reason and the peer address, throttled per reason and address, and never reaches the client | `a per-address cap drops the excess and recovers when one closes`, `a budget for unauthenticated sockets keeps the listener serving`, `a client that closes and immediately reconnects is served`, `a capacity drop is logged with the address and nothing about the peer`, `the CLI logs a capacity drop with the address and no key material`, `the optional allow list drops every other address` |
 | 11 | A key or message text in a log | Nothing. Startup prints the listen address only | No message bodies or keys in logs. Errors are static strings | `no key material or message text crosses the wire in the clear`, `actual CLI starts locally, accepts typed SDK operations, neither logs body nor tokens, and stores privately` |
 | 12 | A connection from an address you did not expect | Dropped before a byte is read | Optional `BUILDER_INBOX_REMOTE_ALLOW` list, exact match on the peer address | `the optional allow list drops every other address` |
 | 13 | Someone with access to the host itself | The inbox database, the keys in the process environment, and the server binary | Out of scope, and unchanged from loopback mode. Run it on a host you trust, with a private data directory | Not applicable |
@@ -111,6 +111,14 @@ or `test/remote-bridge.test.mjs` that shows it closed.
 What an attacker on the network can still observe: that some TCP port exists,
 how many bytes flow and when, and the role name in a first flight if they can
 watch it. None of that is a message, a key, or a way in.
+
+Capacity is checked by tracking sockets rather than counting them, so a slot is
+free as soon as the peer is gone even if its close event has not been delivered
+yet. That matters for a client that restarts or reconnects per call: a refusal
+there would look exactly like a wrong key. The drop itself is silent on the
+wire, which is right for an attacker, so the server writes one line for whoever
+runs it, naming the reason and the peer address and nothing about the role or
+the key.
 
 ## Known limits
 
@@ -142,6 +150,9 @@ watch it. None of that is a message, a key, or a way in.
   arrive within 60 seconds, which is about 17 KB/s for the largest reply.
 - A request larger than 64 KiB is refused by the bridge itself, with a JSON-RPC
   error for that call. It is not forwarded.
+- On a slow link the 60-second frame-body timeout is a floor: about 17 KB/s for
+  the largest possible reply and about 1.7 KB/s for a 100 KB one. Below that the
+  connection closes and the bridge has to restart.
 - The sealed listener must be reached directly. Do not put an HTTP reverse
   proxy, a TLS-terminating proxy, or a port forward in front of it: the
   protocol is not HTTP, and those proxies will break it. A raw TCP forward
@@ -177,6 +188,18 @@ Startup prints both listeners:
 Builder Inbox listening at http://127.0.0.1:8765/mcp
 Builder Inbox sealed listener at bib://203.0.113.10:8766
 ```
+
+A connection dropped for capacity is silent to the client and prints one line
+here, for example:
+
+```
+Builder Inbox dropped a connection for capacity (limit for this address) from 198.51.100.7.
+```
+
+The reason is one of `connection limit`, `unauthenticated limit`,
+`unauthenticated limit for this address`, or `limit for this address`. The line
+never names a role or a key, and it is throttled to one per reason and address
+per minute.
 
 On the reviewer's host, configure the MCP client to start the bridge. The
 command is the same for any client that launches stdio servers:

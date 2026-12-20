@@ -290,6 +290,9 @@ export async function openServer({ dotToken, builderToken, dbPath, repo, port = 
         idleTimeoutMs: remote.idleTimeoutMs, maxConnections: remote.maxConnections,
         maxPending: remote.maxPending, maxPerAddress: remote.maxPerAddress,
         lookupKey: keyFor,
+        onCapacityDrop: (reason, address) => {
+          console.error('Builder Inbox dropped a connection for capacity (' + reason + ') from ' + address + '.');
+        },
         onConnection: async (connection, label) => {
           const mcp = buildMcp(repo, principalFor(label), roster, inbox);
           await mcp.connect(sealedTransport(connection));
